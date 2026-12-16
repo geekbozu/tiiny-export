@@ -190,10 +190,20 @@ from Qwen3). Keep the per-model isolation and file roles from `exporter-porting-
   `_cache_safe_prefix` conservative; partial/64-token tails and generated tails are
   re-prefilled so results stay identical to a fresh prefill. `clear_cache()` resets.
   Multi-turn chat and agentic prompts benefit automatically.
-- Host-side tweaks that mattered: `torch.set_num_threads(min(4, ...))`; fp32 + unsorted
-  top-k for block candidates (fp16 top-k was slow/unstable); alias shared scalar inputs
-  in `CraftSession` (`_shared_input_heads` / `set_dev_input`) so constant scalar fan-out
-  is one device copy; fetch only needed outputs from graphs.
+- Upstream runtime contract (`tiiny_runtime` + `tiiny_example.common.runtime`): sessions
+  take/produce `torch.Tensor`, resolve logical names with
+  `run_named(inputs, outputs=("logits",))`, and use `load_session` from
+  `tiiny_example.common.runtime.craft`; `PortMap` is in `common.runtime.ports`,
+  `install_weight_packages`/`installed_weights` in `common.runtime.weights`, and
+  `SessionOwner`/`zero_input`/cache sharing in `common.runtime.resources`/`CraftSession`.
+  Standard text graphs declare `hidden`, `valid`, `current` (hybrid linear masks are
+  `linear_mask`). Do not import the removed `common.session` or build new code on
+  `tcim_lite`; `bench_probe.py` in `nanbeige-min-example/` auto-detects both runtimes.
+- Host-side tweaks that mattered on the legacy session: `torch.set_num_threads(min(4, ...))`;
+  fp32 + unsorted top-k for block candidates (fp16 top-k was slow/unstable); shared scalar
+  input aliasing (`_shared_input_heads` / `set_dev_input`) so constant scalar fan-out is
+  one device copy; fetch only needed outputs from graphs. Re-check these on the new
+  `tiiny_runtime` contract, which already has fast on-device zero-fill and slice ops.
 - Keep sampling parameters in model config/runtime API, not hard-coded in the server;
   add tests for deterministic sampling, penalty/filter behavior, and prefix reuse.
 
@@ -203,9 +213,11 @@ from Qwen3). Keep the per-model isolation and file roles from `exporter-porting-
    check logits/argmax/cos at every fixture position.
 2. **Golden/device check**: run compiled model on host emulator; check no unsupported
    primitives, no bank conflicts, `.asm.hu` signature; inspect port layouts.
-3. **Real device**: load package via `tcim_lite` (`WeightPackage` install, `Module.load`
-   with `Option(manager)`), run input, compare greedy tokens/logits to the llama.cpp
-   oracle on the exact GGUF. Expect SSFP4 near-tie flips on deterministic tie gaps; judge
+3. **Real device**: install the package with `tiiny_runtime` (`WeightPackage` +
+   `WeightManager`, `load_session`/`CraftSession`, or the low-level `Option(manager)` +
+   `load`), run input, compare greedy tokens/logits to the llama.cpp oracle on the exact
+   GGUF. Legacy environments may still use `tcim_lite`; upstream needs no
+   `LD_LIBRARY_PATH`. Expect SSFP4 near-tie flips on deterministic tie gaps; judge
    correctness by argmax/logit tolerance and multi-prompt agreement.
 4. **Performance stats**: measure prefill tokens/s and decode tok/s separately, report
    acceptance length, and use real prompts >=1K tokens for steady-state claims. Short

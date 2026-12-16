@@ -14,7 +14,12 @@ import sys
 import time
 
 import numpy as np
-import tcim_lite as tcim
+try:
+    import tiiny_runtime as tcim
+    BACKEND = "tiiny_runtime"
+except ImportError:
+    import tcim_lite as tcim
+    BACKEND = "tcim_lite"
 
 
 def main() -> None:
@@ -46,6 +51,7 @@ def main() -> None:
         times.append((time.perf_counter() - t0) * 1e3)
     times.sort()
     print(json.dumps({
+        "backend": BACKEND,
         "pkg": pkgdir,
         "input": inp,
         "shape": list(shape),

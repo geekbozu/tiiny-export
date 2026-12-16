@@ -77,13 +77,15 @@ Copy `out/<name>/pkg` under the device work area (for example
 
 ```bash
 PYTHONPATH=$HOME/tiiny_example \
-LD_LIBRARY_PATH=$HOME/venv/lib/python3.12/site-packages/tcim_lite/lib \
 $HOME/venv/bin/python bench_probe.py \
   /data/tiiny-ops/nanbeige/probes/bw/int4/pkg 60
 ```
 
-`bench_probe.py` prints one JSON line with min/median/mean/max milliseconds after 3 warmup
-runs. Use 60 repetitions; device clock/thermal noise is roughly 10-20%.
+Upstream's `tiiny_runtime` needs no `LD_LIBRARY_PATH`; `bench_probe.py` auto-detects
+`tiiny_runtime` and falls back to legacy `tcim_lite` (for old environments, add
+`LD_LIBRARY_PATH=$HOME/venv/lib/python3.12/site-packages/tcim_lite/lib`). It prints one
+JSON line with min/median/mean/max milliseconds after 3 warmup runs. Use 60 repetitions;
+device clock/thermal noise is roughly 10-20%.
 
 ## Vendor questions this example supports
 

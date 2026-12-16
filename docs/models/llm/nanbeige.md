@@ -22,6 +22,19 @@ The code has one model pipeline: `NanbeigeCraftPipeline` in
 by the export command above. `tiiny_example.llm.common` is for non-DFlash base packages
 only; the final DFlash package uses `tiiny_example.llm.nanbeige_dflash`.
 
+**Runtime contract note:** upstream `main` (`c7618d9`, `96a1665`, `80b8b92`) replaced
+the old vendored `tcim_lite`/`common/session.py` numpy session with the standalone
+`tiiny_runtime` package (`tiiny-runtime-base`, no `LD_LIBRARY_PATH`) and Torch sessions
+under `tiiny_example.common.runtime` (`CraftSession.run_named`, Torch tensor inputs,
+on-device `zero_input`/slice ops, `SessionOwner`, `installed_weights`). This branch's
+`nanbeige_dflash/model.py` targets the older base `46c548e` contract (it imports
+`common.session` and uses NumPy host values); port those imports/calls to
+`common.runtime.craft`/`weights` and `torch.Tensor` host inputs, then re-verify on device
+before merging onto current upstream. The Nanbeige graph ABI names (`hidden`, `valid`,
+`current`; draft `features`, `valid`, `current`) still follow the upstream standard text
+contract. Upstream changed no XH2 compiler or PipelinedTe load-path behavior, so the
+decode-bandwidth findings in this page and the playbook still stand.
+
 ## Model and checkpoint sources
 
 Exact artifacts used for the final `nanbeige43-3b-256k` package (Apache-2.0):
