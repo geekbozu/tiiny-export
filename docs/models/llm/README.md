@@ -2,6 +2,8 @@
 
 Select a family page for supported model types, stages, bucket capacities, and export commands.
 
+For the cross-model porting workflow, measured XH2 decode ceiling, op/compiler dead ends, and validation ladder, see the [Porting Playbook](porting-playbook.md).
+
 | Family page | Model types | Exporter module | Backends |
 |---|---|---|---|
 | [Gemma 4](gemma4.md) | `gemma4_12b`, `gemma4_26b_a4b`, `gemma4_31b` | `llm.gemma4` | `craft` |
@@ -13,6 +15,7 @@ Select a family page for supported model types, stages, bucket capacities, and e
 | [Ministral 3](ministral3.md) | `ministral_3_3b`, `ministral_3_8b` | `llm.ministral3` | `craft` |
 | [Nemotron-H](nemotron_h.md) | `nemotron3_nano_4b` | `llm.nemotron_h` | `craft` |
 | [Qwen3](qwen3.md) | `qwen3_0.6b`, `qwen3_4b`, `qwen3_8b` | `llm.qwen3` | `craft` |
+| [Nanbeige 4.3](nanbeige.md) | `nanbeige4_3_3b` | `llm.nanbeige` | `craft` |
 | [Qwen3 MoE](qwen3_moe.md) | `qwen3_30b_a3b` | `llm.qwen3_moe` | `craft` |
 | [Qwen3-VL](qwen3-vl.md) | `qwen3_vl_4b`, `qwen3_vl_8b` | `llm.qwen3_vl` | `craft` |
 | [Qwen3 MoE-VL](qwen3_moe_vl.md) | `qwen3_vl_30b_a3b` | `llm.qwen3_moe_vl` | `craft` |

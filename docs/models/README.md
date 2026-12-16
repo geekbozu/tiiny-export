@@ -3,8 +3,10 @@
 Pages are organized by exporter family. Types in one family share implementation, while `specs.py` fixes their model defaults, layers, buckets, and resources.
 
 - [LLM and Vision-Language Families](llm/README.md): index of text, MoE, hybrid, and VLM exporters
+- [LLM Porting Playbook](llm/porting-playbook.md): distilled next-model workflow, measured XH2 decode ceiling, and op/compiler findings
 - [Nemotron-H / Nemotron 3 Nano 4B](llm/nemotron_h.md): native Mamba2/attention/MLP component export and state validation
 - [Qwen3 Text LLM](llm/qwen3.md): dense text decoding on the native Craft MLIR backend
+- [Nanbeige 4.3 Text LLM](llm/nanbeige.md): looped dense text decoder, direct GGUF input
 - [Llama and MiniCPM5 Text LLM](llm/llama.md)
 - [Qwen3 MoE Text LLM](llm/qwen3_moe.md): dense MLP and sparse-MoE decoding on the native Craft MLIR backend
 - [Gemma 4 Vision-Language Model](llm/gemma4.md)

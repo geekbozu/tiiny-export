@@ -328,6 +328,21 @@ class CraftSession(HmSession):
         for phys_name in self.port_map.scratch_ports:
             info = self.model.get_input_info(phys_name)
             self.model.set_input(phys_name, np.zeros(tuple(info.shape), dtype=np.dtype(info.dtype)))
+        # Shared scalar inputs (e.g. valid/current) fan out to one device input per stage.
+        # Alias them to one device buffer so each update is a single copy instead of a loop over stages.
+        self._shared_input_heads: dict[str, str] = {}
+        if hasattr(self.model, "set_dev_input") and hasattr(self.model, "get_dev_input"):
+            for name, phys_names in self.port_map.shared_input_map.items():
+                if len(phys_names) <= 1:
+                    continue
+                head = phys_names[0]
+                info = self.model.get_input_info(head)
+                buf = np.zeros(tuple(info.shape), dtype=np.dtype(info.dtype))
+                self.model.set_input(head, buf)
+                dev = self.model.get_dev_input(head)
+                for other in phys_names[1:]:
+                    self.model.set_dev_input(other, dev)
+                self._shared_input_heads[name] = head
 
     @property
     def logical_input_names(self) -> tuple[str, ...]:
@@ -362,6 +377,10 @@ class CraftSession(HmSession):
     def set_input(self, name: str, value: Any) -> None:
         if name in self.port_map.shared_input_map:
             arr = _as_contiguous_numpy(value)
+            head = self._shared_input_heads.get(name)
+            if head is not None:
+                self.model.set_input(head, arr)
+                return
             for phys_name in self.port_map.shared_input_map[name]:
                 self.model.set_input(phys_name, arr)
             return
