@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -355,13 +356,16 @@ class DFlashModel(SessionOwner):
         max_new_tokens: int = 128,
         *,
         sampling: SamplingParams | None = None,
+        on_token: Callable[[int], None] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         params = sampling if sampling is not None else SamplingParams()
         params.validate()
         prompt_ids = self.preprocess_prompt(prompt)
-        return self._generate_from_ids(prompt_ids, max_new_tokens, params, make_rng(params.seed))
+        return self._generate_from_ids(
+            prompt_ids, max_new_tokens, params, make_rng(params.seed), on_token=on_token
+        )
 
     def generate_messages(
         self,
@@ -369,11 +373,16 @@ class DFlashModel(SessionOwner):
         max_new_tokens: int = 128,
         *,
         sampling: SamplingParams | None = None,
+        on_token: Callable[[int], None] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         params = sampling if sampling is not None else SamplingParams()
         params.validate()
         return self._generate_from_ids(
-            self.preprocess_messages(messages), max_new_tokens, params, make_rng(params.seed)
+            self.preprocess_messages(messages),
+            max_new_tokens,
+            params,
+            make_rng(params.seed),
+            on_token=on_token,
         )
 
     @torch.inference_mode()
@@ -383,6 +392,8 @@ class DFlashModel(SessionOwner):
         max_new_tokens: int,
         params: SamplingParams,
         rng: np.random.Generator,
+        *,
+        on_token: Callable[[int], None] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
@@ -453,6 +464,10 @@ class DFlashModel(SessionOwner):
         anchor_pos = input_length
         draft_ctx_len = input_length
         emitted = [anchor]
+        streamed = 0
+        if on_token is not None:
+            on_token(anchor)
+            streamed = 1
         verify_steps = 0
         accepted_total = 0
         started = time.perf_counter()
@@ -516,6 +531,10 @@ class DFlashModel(SessionOwner):
             accepted_total += accepted
             new_tokens = draft_tokens[:accepted] + [bonus]
             emitted.extend(new_tokens)
+            if on_token is not None and streamed < max_new_tokens:
+                for token in new_tokens[: max_new_tokens - streamed]:
+                    on_token(token)
+                    streamed += 1
 
             if direct_decode_features:
                 self._run_ctx(self.ctx_sessions[self.block_size], None, draft_ctx_len, accepted + 1)

@@ -113,6 +113,17 @@ curl http://<device>:8000/v1/chat/completions -H 'Content-Type: application/json
        "max_tokens":128,"temperature":0.7,"top_p":0.9,"top_k":40,"repetition_penalty":1.1,"seed":42}'
 ```
 
+`serve.py` also supports OpenAI-style SSE streaming with `"stream": true` (chunked
+`text/event-stream`: role delta, incremental tokenizer-safe content deltas, finish chunk with
+`tiiny_stats`, optional `stream_options.include_usage`, and `[DONE]`). It keeps a single-threaded
+server, so no concurrent streaming requests, tool calls, or `streaming` tool_calls.
+
+```bash
+curl -N http://<device>:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"nanbeige4.3-3b-dflash","messages":[{"role":"user","content":"Hello"}],
+       "max_tokens":128,"temperature":0.0,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
 ## Notes and Limitations
 
 - Weights default to 4-bit `ssfp` (`--int8` selects 8-bit). Quant groups are `attention` and `mlp`. Native Craft defaults to HMFP KV caches.
