@@ -96,7 +96,7 @@ CLI and Python usage are documented in `docs/models/llm/nanbeige.md`.
   tap feature fill. Decode on photosynthesis (mean accept 2.26) 28.9 -> 30.7 tok/s pre-revert;
   after verify trimming + block revert expected ~35-38 tok/s.
 
-## Final measured numbers (canonical package `nanbeige43-3b-q4km-dflash`)
+## Earlier measured numbers (pre-256K package `nanbeige43-3b-q4km-dflash`; final package is `nanbeige43-3b-256k`, see docs/models/llm/nanbeige.md)
 
 Device, real prompts, greedy unless noted:
 - `The capital of France is` (40 prompt tok): prefill 465 tok/s (s64 bucket), decode 87.0 tok/s,

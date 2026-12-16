@@ -22,6 +22,25 @@ The code has one model pipeline: `NanbeigeCraftPipeline` in
 by the export command above. `tiiny_example.llm.common` is for non-DFlash base packages
 only; the final DFlash package uses `tiiny_example.llm.nanbeige_dflash`.
 
+## Model and checkpoint sources
+
+Exact artifacts used for the final `nanbeige43-3b-256k` package (Apache-2.0):
+
+- Base model + config/tokenizer: [Nanbeige/Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B)
+  (revision `2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12`)
+- Target GGUF: [Nanbeige4.3-3B-Q4_K_M.gguf](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/blob/main/Nanbeige4.3-3B-Q4_K_M.gguf)
+  from [Nanbeige/Nanbeige4.3-3B-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF)
+  (revision `fe50591c889c2beeb957f0bc39a9bec23783846f`)
+- DFlash2 draft GGUF: [Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/blob/main/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf)
+  from [Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF)
+  (revision `45d094369a6b9a069431a3b2dd83dcb8bd4d32fc`); upstream draft model:
+  [Nanbeige/Nanbeige4.3-3B-Dflash2](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2)
+  (revision `0cf2149218bd5ea806c0e7c0760b146b036bd2c4`)
+- `--tokenizer-dir` uses the target base repo's `config.json` + tokenizer files;
+  `--model-dir` is the target Q4_K_M GGUF; `--extra-path` is the DFlash2 Q4_K_M GGUF.
+  The llama.cpp CPU oracle runs on the same target Q4_K_M GGUF; the NPU package is
+  SSFP4 requantized from the dequantized GGUF (not BF16).
+
 ## Supported Model Types
 
 | Model type | Default model | Layers | Context / buckets | Constraints & backends |

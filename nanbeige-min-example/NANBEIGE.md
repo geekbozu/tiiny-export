@@ -1,5 +1,10 @@
 # Nanbeige 4.3-3B traffic math
 
+Source checkpoints (see `docs/models/llm/nanbeige.md` for full links/revisions):
+[Nanbeige/Nanbeige4.3-3B](https://huggingface.co/Nanbeige/Nanbeige4.3-3B) (config/tokenizer),
+[Nanbeige/Nanbeige4.3-3B-Q4_K_M.gguf](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/blob/main/Nanbeige4.3-3B-Q4_K_M.gguf),
+and [Nanbeige/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/blob/main/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf).
+
 Model facts relevant to decode throughput:
 
 | Item | Value |
