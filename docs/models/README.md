@@ -12,6 +12,7 @@ Pages are organized by exporter family. Types in one family share implementation
 - [Qwen3.5 Vision-Language Model](llm/qwen3_5.md)
 - [Qwen3.5 / Qwen3.6 MoE Vision-Language Model](llm/qwen3_5_moe.md)
 - [Ministral 3 Text LLM](llm/ministral3.md)
+- [Nanbeige 4.3 Text LLM](llm/nanbeige.md): looped dense 3B decoding + DFlash2 draft on native Craft
 - [GPT-OSS Text LLM](llm/gpt_oss.md)
 - [Qwen3-VL](llm/qwen3-vl.md)
 - [Qwen3 MoE-VL](llm/qwen3_moe_vl.md)

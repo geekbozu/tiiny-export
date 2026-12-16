@@ -195,7 +195,7 @@ BASELINE_IMAGE_GEN_QUANT = {
 def test_all_model_types_specs_and_groups(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(registry, "check_transformers_lib_version", lambda **kw: True)
     model_types = registry.list_model_types()
-    assert len(model_types) == 82
+    assert len(model_types) == 83
 
     for model_type in model_types:
         if model_type in KNOWN_SDK_INIT_BLOCKED:
