@@ -2,6 +2,26 @@
 
 Looped dense decoder (22 physical layers applied twice, `num_loops=2`, 44 logical layers with per-layer KV caches) exported on the native Craft backend. A GGUF file can be passed directly as `--model-dir`; it is dequantized to an FP16 safetensors checkpoint (cached under `<work-dir>/gguf_checkpoints/<stem>/`) using `--tokenizer-dir` for the HF config and tokenizer files.
 
+## Canonical final package and pipeline map
+
+Use the 256K DFlash package named **`nanbeige43-3b-256k`**:
+
+- Context 262144; buckets: prefill `256/64`, verify `s8`/`s8_greedy`, decode `1`;
+  draft ctx `256/64/8` + block `8` (9 HMM graphs, weights.bin ~2.33 GiB / 2,499,721,728 B).
+- Built by `nanbeige-min-example/export_256k/run_export_large_ctx.py` (default
+  `--output-name nanbeige43-3b-256k`) with the DFlash `--extra-path`.
+- Served/run by `tiiny_example.llm.nanbeige_dflash` (`demo.py` and `serve.py`).
+- Do not use the older scratch packages (`nanbeige43-3b-q4km`,
+  `nanbeige43-3b-q4km-dflash`); they are earlier non-256K/experimental builds.
+
+The code has one model pipeline: `NanbeigeCraftPipeline` in
+`tiiny_export/exporters/llm/nanbeige/craft/export.py`, registered as model type
+`nanbeige4_3_3b`. The extra folders are not alternative pipelines:
+`nanbeige-min-example/` is only a standalone bandwidth probe, and
+`nanbeige-min-example/export_256k/` is only the large-context compile patch/runner used
+by the export command above. `tiiny_example.llm.common` is for non-DFlash base packages
+only; the final DFlash package uses `tiiny_example.llm.nanbeige_dflash`.
+
 ## Supported Model Types
 
 | Model type | Default model | Layers | Context / buckets | Constraints & backends |

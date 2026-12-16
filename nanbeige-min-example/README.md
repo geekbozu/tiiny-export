@@ -4,6 +4,10 @@ Minimal reproducer for the Nanbeige 4.3-3B decode bottleneck on XH2. It assumes 
 `tiiny-export` repo (and the usual `/opt/venv` + `tiiny_ir` / `tiiny_craft` environment)
 already exists; it contains no model weights and no copy of the repo or vendor tree.
 
+This folder is only the bandwidth probe / reproducer, not the Nanbeige model pipeline.
+The canonical model package, exporter pipeline and runtime+server entry points are
+documented in `docs/models/llm/nanbeige.md` (`nanbeige43-3b-256k` + DFlash2 runtime).
+
 It builds small standalone HMM packages with the same 3072x3072 SSFP4 `PipelinedTe`
 geometry as one Nanbeige projection, so the compiler/device team can reproduce the
 load-engine ceiling without downloading the model.
