@@ -113,10 +113,17 @@ curl http://<device>:8000/v1/chat/completions -H 'Content-Type: application/json
        "max_tokens":128,"temperature":0.7,"top_p":0.9,"top_k":40,"repetition_penalty":1.1,"seed":42}'
 ```
 
-`serve.py` also supports OpenAI-style SSE streaming with `"stream": true` (chunked
+`serve.py` supports OpenAI-style SSE streaming with `"stream": true` (chunked
 `text/event-stream`: role delta, incremental tokenizer-safe content deltas, finish chunk with
-`tiiny_stats`, optional `stream_options.include_usage`, and `[DONE]`). It keeps a single-threaded
-server, so no concurrent streaming requests, tool calls, or `streaming` tool_calls.
+`tiiny_stats`, optional `stream_options.include_usage`, and `[DONE]`) and OpenAI tool calling:
+`tools`, `tool_choice` (`auto`/`none`/specific function), `tool_calls` in assistant messages,
+and `role: "tool"` result messages are normalized for the Nanbeige chat template. Model
+`<tool_call>` output (XML format default, JSON supported; optional nonstandard
+`tool_call_format: "json"` request override) is parsed into OpenAI `tool_calls` with
+`finish_reason: "tool_calls"`, including streaming `delta.tool_calls` chunks. Tool arguments
+are coerced using the request's JSON schema. The server does not execute tools; the client
+runs them and sends results back. It keeps a single-threaded server, so no concurrent
+streaming requests.
 
 ```bash
 curl -N http://<device>:8000/v1/chat/completions -H 'Content-Type: application/json' \

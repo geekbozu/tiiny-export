@@ -14,7 +14,11 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tiiny_export" / "vendor" / "tiiny_example"))
 
-from tiiny_example.llm.nanbeige_dflash.serve import make_handler  # noqa: E402
+from tiiny_example.llm.nanbeige_dflash.serve import (  # noqa: E402
+    _parse_tool_call_block,
+    _ToolCallStreamParser,
+    make_handler,
+)
 
 
 class _FakeTokenizer:
@@ -36,8 +40,14 @@ class _FakeModel:
     tokenizer = _FakeTokenizer()
     _tokens = [1, 2, 3]
 
-    def preprocess_messages(self, messages: list[dict[str, str]]) -> torch.Tensor:
-        del messages
+    def preprocess_messages(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tools: list[dict] | None = None,
+        tool_call_format: str = "xml",
+    ) -> torch.Tensor:
+        del messages, tools, tool_call_format
         return torch.tensor([[1, 2, 3, 4]])
 
     def generate_messages(
@@ -47,13 +57,15 @@ class _FakeModel:
         *,
         sampling: object | None = None,
         on_token: object | None = None,
+        tools: list[dict] | None = None,
+        tool_call_format: str = "xml",
     ) -> tuple[str, dict[str, float | int]]:
-        del messages, sampling
+        del messages, sampling, tools, tool_call_format
         tokens = self._tokens[:max_new_tokens]
         if callable(on_token):
             for token in tokens:
                 on_token(token)
-        return "Hello!", {
+        return self.tokenizer.decode(tokens, skip_special_tokens=True), {
             "prompt_tokens": 4,
             "generated_tokens": len(tokens),
             "prefill_seconds": 0.01,
@@ -157,3 +169,105 @@ def test_stream_holds_back_incomplete_utf8_replacement_char() -> None:
     deltas = [event["choices"][0]["delta"]["content"] for event in events[1:-1]]
     assert "".join(deltas) == "🇫"
     assert "\ufffd" not in "".join(deltas)
+
+_TOOL_SCHEMAS = {
+    "get_weather": {
+        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+    }
+}
+
+
+def test_parse_xml_and_json_tool_call_blocks() -> None:
+    xml = (
+        "\n<function=get_weather>\n"
+        "<parameter=city>\nParis\n</parameter>\n"
+        "<parameter=days>\n3\n</parameter>\n"
+        "</function>\n"
+    )
+    name, arguments = _parse_tool_call_block(xml, _TOOL_SCHEMAS)
+    assert name == "get_weather"
+    assert json.loads(arguments) == {"city": "Paris", "days": 3}
+    json_block = '{"name": "get_weather", "arguments": {"city": "Rome", "days": 1}}'
+    name, arguments = _parse_tool_call_block(json_block, _TOOL_SCHEMAS)
+    assert name == "get_weather"
+    assert json.loads(arguments) == {"city": "Rome", "days": 1}
+
+
+def test_stream_tool_parser_handles_split_tags_and_content() -> None:
+    parser = _ToolCallStreamParser(_TOOL_SCHEMAS)
+    pieces = [
+        "Before <tool",
+        "_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n",
+        "</function>\n</tool_call> after",
+    ]
+    events = []
+    for piece in pieces:
+        events.extend(parser.feed(piece))
+    events.extend(parser.finish())
+    content = "".join(value for kind, value in events if kind == "content")
+    calls = [value for kind, value in events if kind == "tool_call"]
+    assert content == "Before  after"
+    assert calls == [("get_weather", '{"city": "Paris"}')]
+
+
+class _ToolFakeTokenizer(_FakeTokenizer):
+    _tool_parts = {
+        10: "<tool_call>\n",
+        11: "<function=get_weather>\n",
+        12: "<parameter=city>\nParis\n</parameter>\n",
+        13: "</function>\n",
+        14: "</tool_call>",
+    }
+
+    def convert_ids_to_tokens(self, tokens: list[int]) -> list[str]:
+        return [str(int(token)) for token in tokens]
+
+    def decode(self, tokens: list[int], skip_special_tokens: bool = True) -> str:
+        del skip_special_tokens
+        return "".join(self._tool_parts.get(int(token), "") for token in tokens)
+
+
+class _ToolFakeModel(_FakeModel):
+    tokenizer = _ToolFakeTokenizer()
+    _tokens = [10, 11, 12, 13, 14]
+
+
+def test_chat_completion_returns_tool_calls_and_streams_them() -> None:
+    server, _, port = _serve_with(_ToolFakeModel())
+    payload = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "max_tokens": 5,
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+    }
+    try:
+        status, _, body = _post(port, payload)
+        status2, _, body2 = _post(port, {**payload, "stream": True})
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status == 200
+    result = json.loads(body)
+    assert result["choices"][0]["finish_reason"] == "tool_calls"
+    assert result["choices"][0]["message"]["content"] is None
+    call = result["choices"][0]["message"]["tool_calls"][0]
+    assert call["type"] == "function"
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Paris"}
+    assert status2 == 200
+    events = [json.loads(line[6:]) for line in body2.decode().splitlines() if line.startswith("data: {")]
+    tool_chunks = [
+        tool for event in events if event.get("choices")
+        for tool in event["choices"][0].get("delta", {}).get("tool_calls", [])
+    ]
+    assert tool_chunks[0]["function"]["name"] == "get_weather"
+    assert json.loads(tool_chunks[-1]["function"]["arguments"]) == {"city": "Paris"}
+    assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def _serve_with(model: object) -> tuple[HTTPServer, str, int]:
+    server = HTTPServer(("127.0.0.1", 0), make_handler(model, "test-model"))  # type: ignore[arg-type]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address[:2]
+    return server, str(host), int(port)

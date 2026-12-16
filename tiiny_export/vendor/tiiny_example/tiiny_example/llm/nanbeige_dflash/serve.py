@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
@@ -75,8 +76,184 @@ class _IncrementalDecoder:
             return self._emit()
         return ""
 
+
+def _tool_call_schemas(tools: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    schemas: dict[str, dict[str, Any]] = {}
+    for tool in tools or ():
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function") if tool.get("type") == "function" else tool
+        if not isinstance(function, dict):
+            continue
+        name = function.get("name")
+        if isinstance(name, str):
+            parameters = function.get("parameters")
+            schemas[name] = parameters if isinstance(parameters, dict) else {}
+    return schemas
+
+
+def _coerce_parameter(raw: str, schema: Any) -> Any:
+    if isinstance(schema, dict):
+        type_name = schema.get("type")
+        if isinstance(type_name, list):
+            type_name = next((value for value in type_name if value != "null"), None)
+        if type_name == "string":
+            return raw
+        if type_name in ("integer", "number", "boolean", "object", "array", "null"):
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError:
+                return raw
+    try:
+        value = json.loads(raw)
+        if not isinstance(value, str):
+            return value
+    except json.JSONDecodeError:
+        pass
+    return raw
+
+
+def _parse_tool_call_block(
+    block: str, schemas: dict[str, dict[str, Any]]
+) -> tuple[str, str] | None:
+    stripped = block.strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            function = data.get("function") if isinstance(data.get("function"), dict) else data
+            name = function.get("name") if isinstance(function, dict) else None
+            if isinstance(name, str):
+                arguments = function.get("arguments", data.get("arguments", {}))
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except json.JSONDecodeError:
+                        pass
+                arguments_str = arguments if isinstance(arguments, str) else json.dumps(
+                    arguments, ensure_ascii=False
+                )
+                return name, arguments_str
+
+    function_match = re.search(r"<function\s*=\s*([^\s>]+)\s*>", block)
+    if function_match is None:
+        return None
+    name = function_match.group(1).strip().strip("\"'")
+    body = block[function_match.end():]
+    end = body.find("</function>")
+    if end != -1:
+        body = body[:end]
+    parameters_schema = schemas.get(name, {})
+    properties = parameters_schema.get("properties") if isinstance(parameters_schema, dict) else {}
+    properties = properties if isinstance(properties, dict) else {}
+    arguments_map: dict[str, Any] = {}
+    for match in re.finditer(r"<parameter\s*=\s*([^\s>]+)\s*>(.*?)</parameter>", body, re.S):
+        key = match.group(1).strip().strip("\"'")
+        raw = match.group(2).strip()
+        arguments_map[key] = _coerce_parameter(raw, properties.get(key))
+    return name, json.dumps(arguments_map, ensure_ascii=False)
+
+
+class _ToolCallStreamParser:
+    """Split decoded text into content and parsed <tool_call> blocks."""
+
+    def __init__(self, schemas: dict[str, dict[str, Any]]) -> None:
+        self.schemas = schemas
+        self.buffer = ""
+        self.in_tool_call = False
+
+    def _emit_tool_call(self, block: str) -> list[tuple[str, Any]]:
+        parsed = _parse_tool_call_block(block, self.schemas)
+        if parsed is None:
+            return [("content", f"<tool_call>{block}</tool_call>")]
+        return [("tool_call", parsed)]
+
+    def feed(self, text: str) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        self.buffer += text
+        while self.buffer:
+            if not self.in_tool_call:
+                index = self.buffer.find("<tool_call>")
+                if index == -1:
+                    keep = 0
+                    for length in range(min(len(self.buffer), len("<tool_call>") - 1), 0, -1):
+                        if "<tool_call>".startswith(self.buffer[-length:]):
+                            keep = length
+                            break
+                    if len(self.buffer) > keep:
+                        end = len(self.buffer) - keep if keep else len(self.buffer)
+                        events.append(("content", self.buffer[:end]))
+                    self.buffer = self.buffer[-keep:] if keep else ""
+                    break
+                if index > 0:
+                    events.append(("content", self.buffer[:index]))
+                self.buffer = self.buffer[index + len("<tool_call>"):]
+                self.in_tool_call = True
+            else:
+                end = self.buffer.find("</tool_call>")
+                if end == -1:
+                    break
+                block = self.buffer[:end]
+                self.buffer = self.buffer[end + len("</tool_call>"):]
+                self.in_tool_call = False
+                events.extend(self._emit_tool_call(block))
+        return events
+
+    def finish(self) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        if self.in_tool_call:
+            events.append(("content", f"<tool_call>{self.buffer}"))
+            self.in_tool_call = False
+            self.buffer = ""
+        elif self.buffer:
+            events.append(("content", self.buffer))
+            self.buffer = ""
+        return events
+
+
+def _split_tool_calls(
+    text: str, schemas: dict[str, dict[str, Any]]
+) -> tuple[str, list[tuple[str, str]]]:
+    parser = _ToolCallStreamParser(schemas)
+    events = parser.feed(text) + parser.finish()
+    content_parts: list[str] = []
+    tool_calls: list[tuple[str, str]] = []
+    for kind, value in events:
+        if kind == "content":
+            content_parts.append(value)
+        else:
+            tool_calls.append(value)
+    return "".join(content_parts), tool_calls
+
+
 def _sse_bytes(payload: dict[str, Any]) -> bytes:
     return b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n"
+
+
+def _request_tools(request: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str]:
+    tools = request.get("tools")
+    if tools is not None and not isinstance(tools, list):
+        raise ValueError("tools must be a list")
+    tool_choice = request.get("tool_choice")
+    if tool_choice == "none":
+        tools = None
+    elif isinstance(tool_choice, dict):
+        function = tool_choice.get("function") if isinstance(tool_choice.get("function"), dict) else {}
+        name = function.get("name")
+        if isinstance(name, str) and isinstance(tools, list):
+            tools = [
+                tool
+                for tool in tools
+                if isinstance(tool, dict)
+                and isinstance(tool.get("function"), dict)
+                and tool["function"].get("name") == name
+            ]
+    tool_call_format = str(request.get("tool_call_format", "xml"))
+    if tool_call_format not in ("xml", "json"):
+        raise ValueError("tool_call_format must be 'xml' or 'json'")
+    return tools, tool_call_format
 
 
 def make_handler(model: DFlashModel, model_name: str):
@@ -150,6 +327,8 @@ def make_handler(model: DFlashModel, model_name: str):
                 if max_tokens < 1:
                     raise ValueError("max_tokens must be positive")
                 request_model = request.get("model", model_name)
+                tools, tool_call_format = _request_tools(request)
+                schemas = _tool_call_schemas(tools)
                 if request.get("stream"):
                     streaming = True
                     self._start_sse()
@@ -163,6 +342,8 @@ def make_handler(model: DFlashModel, model_name: str):
                         "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
                     })
                     decoder = _IncrementalDecoder(model.tokenizer)
+                    parser = _ToolCallStreamParser(schemas)
+                    tool_call_count = 0
 
                     def content_chunk(delta: str) -> dict[str, Any]:
                         return {
@@ -173,29 +354,86 @@ def make_handler(model: DFlashModel, model_name: str):
                             "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
                         }
 
+                    def emit_events(events: list[tuple[str, Any]]) -> None:
+                        nonlocal tool_call_count
+                        for kind, value in events:
+                            if kind == "content":
+                                if value:
+                                    self._write_sse(content_chunk(value))
+                                continue
+                            name, arguments = value
+                            index = tool_call_count
+                            tool_call_count += 1
+                            call_id = f"call_{uuid.uuid4().hex[:24]}"
+                            self._write_sse({
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": request_model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": index,
+                                            "id": call_id,
+                                            "type": "function",
+                                            "function": {"name": name, "arguments": ""},
+                                        }]
+                                    },
+                                    "finish_reason": None,
+                                }],
+                            })
+                            if arguments:
+                                self._write_sse({
+                                    "id": completion_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": request_model,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": index,
+                                                "function": {"arguments": arguments},
+                                            }]
+                                        },
+                                        "finish_reason": None,
+                                    }],
+                                })
+
                     def on_token(token: int) -> None:
                         delta = decoder.feed(token)
                         if delta:
-                            self._write_sse(content_chunk(delta))
+                            emit_events(parser.feed(delta))
 
                     start = time.perf_counter()
                     try:
                         text, stats = model.generate_messages(
-                            messages, max_tokens, sampling=sampling, on_token=on_token
+                            messages,
+                            max_tokens,
+                            sampling=sampling,
+                            on_token=on_token,
+                            tools=tools,
+                            tool_call_format=tool_call_format,
                         )
                     except (BrokenPipeError, ConnectionResetError):
                         self.close_connection = True
                         return
                     tail = decoder.finish()
                     if tail:
-                        self._write_sse(content_chunk(tail))
+                        emit_events(parser.feed(tail))
+                    emit_events(parser.finish())
                     elapsed = time.perf_counter() - start
                     self._write_sse({
                         "id": completion_id,
                         "object": "chat.completion.chunk",
                         "created": created,
                         "model": request_model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "tool_calls" if tool_call_count else "stop",
+                        }],
                         "tiiny_stats": {**stats, "wall_seconds": elapsed},
                     })
                     stream_options = request.get("stream_options")
@@ -217,11 +455,34 @@ def make_handler(model: DFlashModel, model_name: str):
                     self._finish_sse()
                     return
 
-                prompt_ids = model.preprocess_messages(messages)
+                prompt_ids = model.preprocess_messages(
+                    messages, tools=tools, tool_call_format=tool_call_format
+                )
                 ids = prompt_ids[0].tolist()
                 start = time.perf_counter()
-                text, stats = model.generate_messages(messages, max_tokens, sampling=sampling)
+                text, stats = model.generate_messages(
+                    messages,
+                    max_tokens,
+                    sampling=sampling,
+                    tools=tools,
+                    tool_call_format=tool_call_format,
+                )
                 elapsed = time.perf_counter() - start
+                content, parsed_calls = _split_tool_calls(text, schemas)
+                tool_calls = [
+                    {
+                        "id": f"call_{uuid.uuid4().hex[:24]}",
+                        "type": "function",
+                        "function": {"name": name, "arguments": arguments},
+                    }
+                    for name, arguments in parsed_calls
+                ]
+                message: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": content if content.strip() or not tool_calls else None,
+                }
+                if tool_calls:
+                    message["tool_calls"] = tool_calls
                 self._send(
                     200,
                     {
@@ -232,8 +493,8 @@ def make_handler(model: DFlashModel, model_name: str):
                         "choices": [
                             {
                                 "index": 0,
-                                "message": {"role": "assistant", "content": text},
-                                "finish_reason": "stop",
+                                "message": message,
+                                "finish_reason": "tool_calls" if tool_calls else "stop",
                             }
                         ],
                         "usage": {

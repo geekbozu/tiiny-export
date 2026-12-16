@@ -169,10 +169,52 @@ class DFlashModel(SessionOwner):
             "Loaded %s from %s in %.2fs", self.__class__.__name__, self.model_dir, time.perf_counter() - load_start
         )
 
-    def preprocess_messages(self, messages: list[dict[str, str]]) -> torch.Tensor:
-        kwargs = {"enable_thinking": False} if isinstance(self.tokenizer, PreTrainedTokenizerBase) else {}
+    def preprocess_messages(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_call_format: str = "xml",
+    ) -> torch.Tensor:
+        normalized: list[dict[str, Any]] = []
+        for message in messages:
+            if not isinstance(message, dict):
+                normalized.append(message)
+                continue
+            item = dict(message)
+            if item.get("role") == "assistant":
+                if item.get("content") is None:
+                    item["content"] = ""
+                calls = item.get("tool_calls")
+                if isinstance(calls, list):
+                    normalized_calls = []
+                    for call in calls:
+                        if not isinstance(call, dict):
+                            normalized_calls.append(call)
+                            continue
+                        call_copy = dict(call)
+                        function = call_copy.get("function")
+                        if isinstance(function, dict):
+                            function_copy = dict(function)
+                            arguments = function_copy.get("arguments")
+                            if isinstance(arguments, str):
+                                try:
+                                    function_copy["arguments"] = json.loads(arguments)
+                                except json.JSONDecodeError:
+                                    pass
+                            call_copy["function"] = function_copy
+                        normalized_calls.append(call_copy)
+                    item["tool_calls"] = normalized_calls
+            elif item.get("role") == "tool" and item.get("content") is None:
+                item["content"] = ""
+            normalized.append(item)
+        kwargs: dict[str, Any] = {}
+        if isinstance(self.tokenizer, PreTrainedTokenizerBase):
+            kwargs.update(enable_thinking=False, preserve_thinking=False)
+            if tools:
+                kwargs.update(tools=tools, tool_call_format=tool_call_format)
         encoded = self.tokenizer.apply_chat_template(
-            messages,
+            normalized,
             add_generation_prompt=True,
             return_tensors="pt",
             return_dict=True,
@@ -369,16 +411,18 @@ class DFlashModel(SessionOwner):
 
     def generate_messages(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         max_new_tokens: int = 128,
         *,
         sampling: SamplingParams | None = None,
         on_token: Callable[[int], None] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_call_format: str = "xml",
     ) -> tuple[str, dict[str, Any]]:
         params = sampling if sampling is not None else SamplingParams()
         params.validate()
         return self._generate_from_ids(
-            self.preprocess_messages(messages),
+            self.preprocess_messages(messages, tools=tools, tool_call_format=tool_call_format),
             max_new_tokens,
             params,
             make_rng(params.seed),
