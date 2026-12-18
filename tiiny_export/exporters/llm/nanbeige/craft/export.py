@@ -19,6 +19,7 @@ from tiiny_export.exporters.common.craft import (
 
 from .dflash import DFlashBlockGraph, DFlashConfig, DFlashCtxGraph
 from .graph import NanbeigeGraph, NanbeigePrecision
+from .large_ctx import install as install_large_ctx_guard
 from .model import NanbeigeCraftConfig
 from .weights import _make_weight_resolver
 
@@ -43,6 +44,7 @@ class NanbeigeCraftPipeline(CraftExportPipeline):
         dflash_ctx_lengths: tuple[int, ...] = (256, 8),
         dflash_block_size: int = 8,
     ) -> None:
+        install_large_ctx_guard()
         super().__init__(model_dir=model_dir, model_name=model_name)
         self.context_length = int(context_length)
         self.input_sequence_lengths = tuple(int(length) for length in input_sequence_lengths)

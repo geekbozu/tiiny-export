@@ -21,6 +21,12 @@ def _parse_csv(value: str | None) -> set[str] | None:
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--model-type", required=True, choices=list_model_types(), help="Model type to export")
     parser.add_argument("--model-dir", default=None, help="Path to model directory (overrides config default)")
+    parser.add_argument(
+        "--context-length",
+        type=int,
+        default=None,
+        help="Override model context length (model-specific; Nanbeige: 32768, 65536, 131072, 262144)",
+    )
     parser.add_argument("--project-root", default=os.getcwd())
     parser.add_argument("--work-dir", default="work_dirs")
     parser.add_argument("--output-dir", default="output")
@@ -162,6 +168,8 @@ def _resolve_output_dir_arg(value: str, project_root: str) -> str:
 
 def _build_exporter_kwargs(args: argparse.Namespace, project_root: str) -> dict[str, Any]:
     exporter_kwargs: dict[str, Any] = {}
+    if getattr(args, "context_length", None) is not None:
+        exporter_kwargs["context_length"] = args.context_length
     if args.extra_path is not None:
         exporter_kwargs["extra_path"] = _resolve_project_local_path(args.extra_path, project_root)
     if args.codec_dir is not None:

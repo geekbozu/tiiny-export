@@ -8,19 +8,19 @@ Use the 256K DFlash package named **`nanbeige43-3b-256k`**:
 
 - Context 262144; buckets: prefill `256/64`, verify `s8`/`s8_greedy`, decode `1`;
   draft ctx `256/64/8` + block `8` (9 HMM graphs, weights.bin ~2.33 GiB / 2,499,721,728 B).
-- Built by `nanbeige-min-example/export_256k/run_export_large_ctx.py` (default
-  `--output-name nanbeige43-3b-256k`) with the DFlash `--extra-path`.
+- Built by the normal `tiiny-export` command with `--context-length 262144`
+  (`--output-name nanbeige43-3b-256k`) and the DFlash `--extra-path`; large-context
+  RAM handling is automatic in the Nanbeige pipeline.
 - Served/run by `tiiny_example.llm.nanbeige_dflash` (`demo.py` and `serve.py`).
 - Do not use the older scratch packages (`nanbeige43-3b-q4km`,
   `nanbeige43-3b-q4km-dflash`); they are earlier non-256K/experimental builds.
 
 The code has one model pipeline: `NanbeigeCraftPipeline` in
 `tiiny_export/exporters/llm/nanbeige/craft/export.py`, registered as model type
-`nanbeige4_3_3b`. The extra folders are not alternative pipelines:
-`nanbeige-min-example/` is only a standalone bandwidth probe, and
-`nanbeige-min-example/export_256k/` is only the large-context compile patch/runner used
-by the export command above. `tiiny_example.llm.common` is for non-DFlash base packages
-only; the final DFlash package uses `tiiny_example.llm.nanbeige_dflash`.
+`nanbeige4_3_3b`. The standalone bandwidth probe lives on its own
+`nanbeige-min-example` branch, not in the exporter branch. `tiiny_example.llm.common`
+is for non-DFlash base packages only; the final DFlash package uses
+`tiiny_example.llm.nanbeige_dflash`.
 
 **Runtime contract:** `DFlashModel` subclasses `SessionOwner` and uses the upstream
 `tiiny_runtime` package plus `tiiny_example.common.runtime` Torch sessions
@@ -59,6 +59,31 @@ tiiny-export --model-type nanbeige4_3_3b --model-dir /models/Nanbeige4.3-3B-Q4_K
   --tokenizer-dir /models/nanbeige-hf --extra-path /models/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf \
   --output-name nanbeige43-3b-dflash
 ```
+
+## Context-length builds
+
+`--context-length` selects one of the supported Nanbeige context builds: `32768`,
+`65536`, `131072`, or `262144` (default). It rewrites graph cache/RoPE metadata, package
+`config.json`, and DFlash validation together; buckets stay prefill `256/64`, verify `8`,
+decode `1`, draft ctx `256/64/8`. If `--output-name` is omitted with an explicit context
+flag, the default package name gets a `-ctx32k`/`-ctx64k`/`-ctx128k`/`-ctx256k` suffix.
+
+```bash
+# Build each context size (with DFlash2 draft)
+for ctx in 32768 65536 131072 262144; do
+  k=$((ctx / 1024))
+  tiiny-export --model-type nanbeige4_3_3b \
+    --model-dir /models/Nanbeige4.3-3B-Q4_K_M.gguf \
+    --tokenizer-dir /models/nanbeige-hf \
+    --extra-path /models/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf \
+    --context-length "$ctx" --output-name "nanbeige43-3b-${k}k"
+done
+```
+
+HMFP8 target KV cache footprints (44 logical layers, 8 KV heads ×128 head_dim, plus
+draft caches ~2.5 GiB): `32K ~2.75 GiB`, `64K ~5.5 GiB`, `128K ~11 GiB`,
+`256K ~22 GiB`. Larger contexts lower compile memory headroom and take longer because
+attention scans more cache; 256K remains the device-tested ceiling.
 
 The base package is loaded by `tiiny_example.llm.common`; with `--extra-path` the DFlash runtime entry point is `tiiny_example.llm.nanbeige_dflash`.
 
@@ -136,8 +161,8 @@ curl -N http://<device>:8000/v1/chat/completions -H 'Content-Type: application/j
 - Weights default to 4-bit `ssfp` (`--int8` selects 8-bit). Quant groups are `attention` and `mlp`. Native Craft defaults to HMFP KV caches.
 - Supports tied or untied input embeddings and LM-head weights, and rejects checkpoints with non-SiLU activations, attention bias, `skip_loop_final_norm=True`, or dynamic RoPE.
 - `--model-dir` may be a `.gguf` file: the exporter dequantizes it (Q4_K/Q5_K/Q6_K/Q8_0/F16/F32 via the `gguf` package) into a sharded FP16 safetensors checkpoint, copying `config.json` and tokenizer files from `--tokenizer-dir`.
-- Shape limits: hidden 3072, intermediate 10752, q out 6144, kv 1024, vocab 166144, head_dim 128, context 262144 (256K; config supports 524288). HMFP8 KV caches at 256K take ~44x2x256 MiB = ~22 GiB on the card; draft caches ~2.5 GiB. Measured on device: the DFlash package allocates lazily (~2.4 GiB after load, ~26.9 GiB after first prefill/decode), card pool 47.88 GiB, leaving ~20.9 GiB free. On device at 256K: 996-token prompt prefill 1347 tok/s (buckets 256/64); 974-token prompt prefill 1520 tok/s with steady DFlash greedy decode 28.6 tok/s (accept 1.74) vs non-speculative s1 17.1 tok/s; 3834-token prompt prefill 1209 tok/s with DFlash decode 31.1 tok/s (accept 2.25) vs s1 15.8 tok/s; 7716-token prompt prefill 847 tok/s (31 x 256 chunks). Short prompts show higher decode from near-perfect acceptance (Paris greedy 91.6 tok/s, accept 7.0) and are not representative of 1K+ agentic prompts. Decode is limited by SM/WB int8 weight-fill bandwidth (~125-150 GB/s expanded); see [Porting Playbook](porting-playbook.md) section 0.
-- Large-context compilation: HMCC's compiler interprets the dataflow entry template, which carries one FP16 input per layer cache (88 caches = 47 GB at 256K) and OOMs a 24 GB host. `nanbeige-min-example/export_256k/patch_large_ctx.py` compiles only the unused entry template with 64-token cache shapes and rewrites its `model.json` cache inputs back to `[1,8,262144,128]` (strides/mem_size); run the exporter through `nanbeige-min-example/export_256k/run_export_large_ctx.py` with that directory on `PYTHONPATH` so worker processes load `sitecustomize.py` and apply the patch. With `TIINY_SKIP_DEVICE_CHECK=1` the patcher also skips golden checking and runs the emulator's four tile partitions in parallel (`TIINY_TILE_ONLY`), since `.asm.hu` is written only after full emulation; do not alter the golden input values (the emulator uses them to exercise the kernel's real paths and corrupting them yields wrong compiled kernels). Hardware validation is still required on the device.
+- Shape limits: hidden 3072, intermediate 10752, q out 6144, kv 1024, vocab 166144, head_dim 128, context 32768/65536/131072/262144 (256K configuration max is 524288). HMFP8 KV caches at 256K take ~44x2x256 MiB = ~22 GiB on the card; draft caches ~2.5 GiB. Measured on device: the DFlash package allocates lazily (~2.4 GiB after load, ~26.9 GiB after first prefill/decode), card pool 47.88 GiB, leaving ~20.9 GiB free. On device at 256K: 996-token prompt prefill 1347 tok/s (buckets 256/64); 974-token prompt prefill 1520 tok/s with steady DFlash greedy decode 28.6 tok/s (accept 1.74) vs non-speculative s1 17.1 tok/s; 3834-token prompt prefill 1209 tok/s with DFlash decode 31.1 tok/s (accept 2.25) vs s1 15.8 tok/s; 7716-token prompt prefill 847 tok/s (31 x 256 chunks). Short prompts show higher decode from near-perfect acceptance (Paris greedy 91.6 tok/s, accept 7.0) and are not representative of 1K+ agentic prompts. Decode is limited by SM/WB int8 weight-fill bandwidth (~125-150 GB/s expanded); see [Porting Playbook](porting-playbook.md) section 0.
+- Large-context compilation (Nanbeige-specific guard): HMCC's compiler interprets the unused dataflow entry template, which carries 88 FP16 cache inputs (~47 GB at 256K), and can OOM a 24 GB host. `tiiny_export/exporters/llm/nanbeige/craft/large_ctx.py` detects available RAM (cgroup limit/usage and `/proc/meminfo`), estimates the template footprint, and when it exceeds the safe budget compiles the unused template with 64-token cache types and restores the emitted `model.json` cache inputs to the requested context/strides/mem_size. It installs automatically in Nanbeige's pipeline constructor so fresh compile workers inherit it; no `sitecustomize.py`, PYTHONPATH hook, or `TIINY_SKIP_DEVICE_CHECK` is needed. When the guard activates, the device-check emulator's four tile partitions run in parallel. This stays Nanbeige-specific until the compiler handles large cache ABI types lazily; hardware validation on the device is still required.
 - See [Porting Playbook](porting-playbook.md) for the distilled next-model checklist, measured XH2 decode limits and dead ends, [Craft backend](../../exporter/craft.md), [CLI reference](../../reference/cli.md), [shared LLM ABI](../common/llm-abi.md), and [RoPE conventions](../common/rope.md).
 
 ## License and Attribution

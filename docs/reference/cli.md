@@ -13,7 +13,7 @@
 
 ## Common Options
 
-- **Core paths & selection**: `--model-type`, `--model-dir`, `--project-root`, `--work-dir`, `--output-dir`, `--output-name`.
+- **Core paths & selection**: `--model-type`, `--model-dir`, `--context-length` (model-specific; Nanbeige accepts `32768|65536|131072|262144`), `--project-root`, `--work-dir`, `--output-dir`, `--output-name`.
 - **Concurrency & precision**: `--max-concurrent`, `--weight-bits {4,5,6,7,8}`, `--act-bits {8,16}`, `--int8`, `--quant-groups`. `--max-concurrent` bounds parallel graph compilations (`0` unlimited), while Craft SDK `jobs` controls internal block parallelism. `--int8` is an alias for 8-bit weights when `--weight-bits` is omitted; per-model verified defaults apply when neither is passed.
 - **Multi-checkpoint paths**: `--tokenizer-dir`, `--extra-path`, `--codec-dir`, `--vae-dir`, `--preprocess-dir`, `--whisper-model-dir`.
 - **Stage & artifact control**: `--stages`, `--skip-stages`, `--reuse-artifacts`, `--skip-postprocess`, `--ui auto|rich|plain`.

@@ -16,6 +16,9 @@ class NanbeigeConfig(TextLLMExporterConfig):
     dflash_ctx_lengths: tuple[int, ...] = (256, 64, 8)
 
 
+CONTEXT_LENGTHS: tuple[int, ...] = (32768, 65536, 131072, 262144)
+
+
 MODELS: dict[str, NanbeigeConfig] = {
     "nanbeige4_3_3b": NanbeigeConfig(
         model_dir="Nanbeige/Nanbeige4.3-3B",

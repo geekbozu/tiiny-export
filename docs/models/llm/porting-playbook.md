@@ -129,19 +129,21 @@ from Qwen3). Keep the per-model isolation and file roles from `exporter-porting-
   (`auto_hmfp_cache`); check the KV memory at target context.
 - **Compilation**:
   - Large contexts: HMCC interprets the dataflow entry template, which carries one FP16
-    input per layer cache (88 caches = ~47 GB at 256K) and OOMs a 24 GB host. Use
-    `research/patch_large_ctx.py` + `research/sitecustomize.py`: shrink only the unused
-    entry-template cache types to 64 tokens, then patch `model.json` cache inputs back
-    to the real `[1,8,262144,128]` shape/strides/mem_size.
-  - With `TIINY_SKIP_DEVICE_CHECK=1`, the patcher runs the emulator's four tile
-    partitions in parallel (`TIINY_TILE_ONLY`). `.asm.hu` is only emitted after device
-    emulation, so skipping it is a compile-time choice, not a free pass.
+    input per layer cache (88 caches = ~47 GB at 256K) and can OOM a 24 GB host. Nanbeige's
+    `large_ctx.py` guard detects available RAM (cgroup + `/proc/meminfo`), shrinks only the
+    unused entry-template cache types to 64 tokens when needed, restores `model.json` cache
+    inputs to the requested `[1,8,context,128]` shape/strides/mem_size, and auto-installs
+    in fresh compile workers. It remains Nanbeige-specific until the compiler handles large
+    cache ABI types lazily. When active, the device-check emulator runs its four tile
+    partitions in parallel; `.asm.hu` is emitted only after device emulation, so emulator
+    checks remain a compile-time choice, not a free pass.
   - **Never mutate golden INT32/NPY inputs to speed device check.** Those values drive
     real kernel paths/tiling indices; corrupting them produces wrong `.asm.hu` kernels
     (garbage text/outputs). Validate the compiled `.asm.hu` signature against a known
     good build and always run on hardware before trusting a compile-path tweak.
-  - Use `research/run_export_large_ctx.py` for the 256K build; raise `--max-concurrent`
-    within host RAM. A cold 256K compile can be ~12-14 min; cached rebuilds ~2-3 min.
+  - Context variants use `--context-length 32768|65536|131072|262144`; raise
+    `--max-concurrent` within host RAM. A cold 256K compile can be ~12-14 min; cached
+    rebuilds ~2-3 min.
 
 ## 3. Draft model / speculative decoding (DFlash2 pattern)
 

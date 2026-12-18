@@ -84,7 +84,7 @@ _EXPORTER_SPECS: dict[str, ExporterSpec] = {
     ),
     "nanbeige4_3_3b": ExporterSpec(
         "tiiny_export.exporters.llm.nanbeige.exporter",
-        exporter_kwargs=frozenset({"tokenizer_dir", "extra_path"}),
+        exporter_kwargs=frozenset({"tokenizer_dir", "extra_path", "context_length"}),
     ),
     "llama_3_1_8b": ExporterSpec("tiiny_export.exporters.llm.llama.exporter"),
     "llama_3_2_1b": ExporterSpec("tiiny_export.exporters.llm.llama.exporter"),
@@ -381,6 +381,8 @@ def create_exporter(
         raise ValueError(f"{model_type} does not yet support --weight-bits {weight_bits}; use 4 or 8")
     if act_bits is not None and "act_bits" not in spec.exporter_kwargs:
         raise ValueError(f"{model_type} does not yet support --act-bits {act_bits}")
+    if (exporter_kwargs or {}).get("context_length") is not None and "context_length" not in spec.exporter_kwargs:
+        raise ValueError(f"{model_type} does not support --context-length")
 
     spec.check_transformers_version()
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 from tiiny_export.core.gguf_checkpoint import (
@@ -13,7 +14,7 @@ from tiiny_export.core.gguf_checkpoint import (
 from tiiny_export.exporters.base_exporter import BaseExporter
 from tiiny_export.exporters.common.component_spec import ArtifactRegistry, ComponentSpec
 from tiiny_export.exporters.common.text_exporter import BaseTextLLMExporter
-from tiiny_export.exporters.llm.nanbeige.specs import MODELS
+from tiiny_export.exporters.llm.nanbeige.specs import CONTEXT_LENGTHS, MODELS
 
 
 class NanbeigeExporter(BaseTextLLMExporter):
@@ -29,9 +30,16 @@ class NanbeigeExporter(BaseTextLLMExporter):
         quant_groups: dict | None = None,
         tokenizer_dir: str | None = None,
         extra_path: str | None = None,
+        context_length: int | None = None,
     ) -> None:
+        if context_length is not None and context_length not in CONTEXT_LENGTHS:
+            choices = ", ".join(f"{value // 1024}K" for value in CONTEXT_LENGTHS)
+            raise ValueError(f"context_length must be one of {choices}, got {context_length}")
+        config = MODELS[model_type]
+        if context_length is not None:
+            config = replace(config, context_length=int(context_length))
         checkpoint_root = Path(project_root) / work_dir / "gguf_checkpoints"
-        resolved_model_dir = model_dir or MODELS[model_type].model_dir
+        resolved_model_dir = model_dir or config.model_dir
         gguf_path = None
         if is_gguf_path(resolved_model_dir):
             gguf_path = resolved_model_dir
@@ -51,7 +59,7 @@ class NanbeigeExporter(BaseTextLLMExporter):
                 self.dflash_model_dir = str(draft_dir)
         super().__init__(
             model_type,
-            config=MODELS[model_type],
+            config=config,
             project_root=project_root,
             work_dir=work_dir,
             output_dir=output_dir,
@@ -63,6 +71,9 @@ class NanbeigeExporter(BaseTextLLMExporter):
             # Name the package after the GGUF file, not the converted checkpoint directory.
             self.model_name = Path(gguf_path).stem
             self.output_name = self._validate_output_name(self.model_name)
+            self._reset_output_paths()
+        if context_length is not None:
+            self.output_name = self._validate_output_name(f"{self.model_name}-ctx{context_length // 1024}k")
             self._reset_output_paths()
 
     def _build_component_specs(self) -> list[ComponentSpec]:
