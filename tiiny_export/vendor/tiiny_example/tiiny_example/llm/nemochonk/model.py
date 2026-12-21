@@ -1,0 +1,2792 @@
+"""Run a NemoChonk text+vision+MTP Craft package on Tiiny Pocket."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from safetensors import safe_open
+from safetensors.torch import load_file
+
+from tiiny_example.common.logging import get_logger
+from tiiny_example.common.runtime.resources import SessionOwner
+from tiiny_example.common.sampling import (
+    SamplingParams,
+    filtered_probs,
+    make_rng,
+    penalize_logits,
+    sample_probs,
+)
+from tiiny_example.common.tokenizers.tokenizer_utils import build_tokenizer_from_dir
+from tiiny_example.llm.nemochonk.checkpoint import dequantize_mxfp4
+from tiiny_example.llm.nemochonk.layout import BLOCKS
+
+
+logger = get_logger(__name__)
+
+
+class NemoChonkModel(SessionOwner):
+    """Inference wrapper around the per-block native Craft graphs."""
+
+    def __init__(self, model_dir: str | Path, weight_manager: Any | None = None) -> None:
+        os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+        os.environ.setdefault("GOMP_SPINCOUNT", "0")
+        load_start = time.perf_counter()
+        with self.loading_sessions(weight_manager):
+            self._load_package(Path(model_dir).expanduser().resolve(), load_start)
+
+    def _load_package(self, root: Path, load_start: float) -> None:
+        self.model_dir = root
+        self.config = config = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        self.context_length = int(config["context_length"])
+        self.max_context_length = int(config.get("max_context_length", self.context_length))
+        self.prefill_length = int(config.get("prefill_sequence_length", 0))
+        self.verify_length = int(config.get("verify_sequence_length", 0))
+        self.dsa_top_k = int(config.get("dsa_top_k", 2048))
+        self.dsa_dense_limit = int(config.get("dsa_dense_limit", self.dsa_top_k))
+        self.dsa_scan_buckets = tuple(int(x) for x in config.get("dsa_scan_buckets", (4096, 16384, 65536)))
+        self._disable_prefix_cache = True
+        self.mtp_prime_length = int(config.get("mtp_prime_sequence_length", 0))
+        self.resident = int(config.get("expert_resident", 64))
+        self.resident_by_prefix: dict[str, int] = {}
+        for item in (config.get("int8_experts") or {}).get("prefixes", ()):
+            self.resident_by_prefix[str(item["prefix"])] = int(item["first"])
+        self.routed_scale = 3.16
+        self.clamp_scale = 16.0
+        self.patches = int(config["vision"]["patches"])
+        self.vision_layers = int(config["vision"]["layers"])
+        self.image_token_id = int(config["vision"]["image_token_id"])
+        self.image_break_token_id = int(config["vision"]["image_break_token_id"])
+        self.image_end_token_id = int(config["vision"]["image_end_token_id"])
+        self.eos_ids = {2}
+
+        self.embedding_weight = load_file(str(root / config["embedding_path"]))["weight"].to(torch.float16).contiguous()
+        self._embedding_resident = False
+        self._overflow_resident = False
+        self.llm_graphs = config["llm_graphs"]
+        self.prefill_available = bool(
+            self.prefill_length
+            and self.prefill_length % 32 == 0
+            and "ppre" in self.llm_graphs
+            and all(
+                key in self.llm_graphs
+                for key in (
+                    "pt33_pre",
+                    "pt33_post_34_pre",
+                    "pt34_post_35_36_pre",
+                    "pt36_post_37_pre",
+                    "pt37_post_38_39_head",
+                )
+            )
+        )
+        self._verify_keys = (
+            "vpre",
+            "vt33_pre",
+            "vt33_post_34_pre",
+            "vt34_post_35_36_pre",
+            "vt36_post_37_pre",
+            "vt37_post_38_39_head",
+        )
+        self.verify_available = bool(
+            self.verify_length > 0 and all(key in self.llm_graphs for key in self._verify_keys)
+        )
+        self.mtp_prime_available = bool(
+            self.mtp_prime_length > 0 and "mtp_prime" in self.llm_graphs
+        )
+        self.vision_graphs = config["vision_graphs"]
+        self.fused_chunks = {k: tuple(int(i) for i in v) for k, v in config.get("llm_chunks", {}).items()}
+        self.fused = bool(self.fused_chunks)
+        self.overflow_moe_blocks = {int(i) for i in config.get("overflow_moe_blocks", ())}
+        self._session_cache: dict[str, Any] = {}
+        self._run_cache: dict[str, Any] = {}
+        self._shared_current: Any | None = None
+        self._shared_past_len: Any | None = None
+        self._prefill_sessions: dict[str, Any] = {}
+        self._prefill_run_cache: dict[str, Any] = {}
+        self._prefill_aliases: set[tuple[str, str]] = set()
+        self._prefill_saved: dict[tuple[str, str], np.ndarray] = {}
+        self._prefill_probe: np.ndarray | None = None
+        self._prefix_cache: OrderedDict[bytes, dict[str, Any]] = OrderedDict()
+        self._prefix_cache_bytes = 0
+        self._prefix_cache_limit = 512 * 1024 * 1024
+        self._prefill_dsa_active = self.context_length
+        self._prefill_dirty = False
+        self._zero_buffers: dict[tuple, np.ndarray] = {}
+        self._mtp_sessions: dict[str, Any] = {}
+        self._mtp_prime_bound = False
+        self._verify_sessions: dict[str, Any] = {}
+        self._verify_swaps: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+
+        tokenizer_dir = root / config["tokenizer_dir"]
+        try:
+            self.tokenizer = build_tokenizer_from_dir(tokenizer_dir)
+        except Exception as exc:  # noqa: BLE001 - package can still run by token IDs
+            logger.warning("Tokenizer unavailable (%s); pass input_ids directly", exc)
+            self.tokenizer = None
+
+        overflow_path = root / config.get("overflow", {}).get("asset_path", "overflow_experts.safetensors")
+        self._overflow_path = overflow_path
+        self._overflow_handle = (
+            safe_open(str(overflow_path), framework="pt", device="cpu") if overflow_path.is_file() else None
+        )
+        self._overflow_cache: OrderedDict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._overflow_cache_limit = 2048
+        self._int8 = self._load_int8_asset(root, config)
+        self._overflow_out = torch.empty((1, 1, 768), dtype=torch.float16)
+        if self._int8 is not None:
+            self._int8["out_fp16"] = self._overflow_out.numpy()
+        torch.set_num_threads(min(4, max(1, torch.get_num_threads())))
+        self._vision_cache: dict[str, Any] = {}
+        self._vision_weights_installed = False
+        self._vision_weight_package: Any | None = None
+        self._llm_weight_package: Any | None = None
+        self._llm_weights_installed = False
+        self._caches: dict[str, Any] = {}
+        self._chunk_info: dict[str, dict[str, Any]] = {}
+        self._chunk_order = list(self.fused_chunks)
+        for chunk_key, blocks in self.fused_chunks.items():
+            gdp = [i for i in blocks if BLOCKS[i][1] == "gdp"]
+            dsa = [i for i in blocks if BLOCKS[i][1] == "dsa"]
+            self._chunk_info[chunk_key] = {"blocks": blocks, "gdp": gdp, "dsa": dsa}
+        self._graph_kind: dict[str, str] = {}
+        if self.fused:
+            for chunk_key in self._chunk_order:
+                self._graph_kind[chunk_key] = "chunk"
+            start = max(i for blocks in self.fused_chunks.values() for i in blocks) + 1
+            for block in BLOCKS[start:]:
+                block_idx, block_attention, _, ffn_kind, _ = block
+                block_key = f"b{block_idx:02d}"
+                if block_attention == "gdp":
+                    self._graph_kind[block_key] = "gdp"
+                    if ffn_kind == "moe":
+                        self._graph_kind[f"{block_key}_pre"] = "gdp"
+                elif ffn_kind == "moe":
+                    self._graph_kind[f"{block_key}_pre"] = "dsa"
+        else:
+            for block_idx, block_attention, _, ffn_kind, _ in BLOCKS:
+                block_key = f"b{block_idx:02d}"
+                if block_attention == "gdp":
+                    self._graph_kind[block_key] = "gdp"
+                    if ffn_kind == "moe":
+                        self._graph_kind[f"{block_key}_pre"] = "gdp"
+                elif ffn_kind == "moe":
+                    self._graph_kind[f"{block_key}_pre"] = "dsa"
+        self.suffix_fused = "s01" in self.llm_graphs
+        if self.suffix_fused:
+            for skey, gdp, dsa in (
+                ("s01", [34], []),
+                ("s02", [35], [36]),
+                ("s03", [37], []),
+                ("s04", [38, 39], []),
+            ):
+                self._chunk_info[skey] = {"blocks": (), "gdp": gdp, "dsa": dsa}
+                self._graph_kind[skey] = "chunk"
+        self.tail_fused = "t01" in self.llm_graphs
+        if self.tail_fused:
+            for tkey, gdp, dsa in (
+                ("t01", [34], []),
+                ("t02", [35], [36]),
+                ("t03", [37], []),
+                ("t04", [38, 39], []),
+            ):
+                self._chunk_info[tkey] = {"blocks": (), "gdp": gdp, "dsa": dsa}
+                self._graph_kind[tkey] = "chunk"
+            for key in self.llm_graphs:
+                if key == "t02_sparse" or key.startswith("t02_sparse_"):
+                    self._chunk_info[key] = {"blocks": (), "gdp": [35], "dsa": [36]}
+                    self._graph_kind[key] = "chunk"
+        if "cpre" in self._chunk_info:
+            for key in self.llm_graphs:
+                if key == "cpre_sparse" or key.startswith("cpre_sparse_"):
+                    self._chunk_info[key] = dict(self._chunk_info["cpre"])
+                    self._graph_kind[key] = "chunk"
+        self._cache_owners: set[tuple[str, str]] = set()
+        self._sparse_decode_ready: set[str] = set()
+        self._sparse_decode_key: dict[str, str] = {}
+        self._prefill_started_keys: set[str] = set()
+        self._mtp_caches: dict[str, Any] = {}
+        self._reset_caches()
+        logger.info("Loaded NemoChonk package from %s in %.2fs", root, time.perf_counter() - load_start)
+
+    def _load_int8_asset(self, root: Path, config: dict[str, Any]) -> dict[str, Any] | None:
+        spec = config.get("int8_experts")
+        if not spec:
+            return None
+        path = root / spec["path"]
+        if not path.is_file():
+            return None
+        prefixes = {
+            str(item["prefix"]): (int(item["first"]), int(item["count"]), int(item["base_record"]))
+            for item in spec["prefixes"]
+        }
+        record_bytes = int(spec["record_bytes"])
+        tail_records = max(
+            (base + count for first, count, base in prefixes.values() if first > 0),
+            default=0,
+        )
+        total_records = max(base + count for _, count, base in prefixes.values())
+        mm = np.memmap(str(path), dtype=np.uint8, mode="r")
+        array = None
+        try:
+            if total_records * record_bytes == path.stat().st_size and total_records:
+                array = np.fromfile(str(path), dtype=np.uint8, count=total_records * record_bytes)
+                tail_records = total_records
+            elif tail_records:
+                array = np.fromfile(str(path), dtype=np.uint8, count=tail_records * record_bytes)
+        except MemoryError:
+            array = None
+        unified_path = Path(__file__).with_name("liboverflow_unified.so")
+        lib_path = unified_path if unified_path.is_file() else Path(__file__).with_name("liboverflow.so")
+        if not lib_path.is_file():
+            return None
+        library = ctypes.CDLL(str(lib_path))
+        fn = library.nemochonk_expert_forward
+        fn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        fn.restype = None
+        if unified_path.is_file():
+            batch_library = library
+        else:
+            batch_lib_path = Path(__file__).with_name("liboverflow_batch.so")
+            batch_library = ctypes.CDLL(str(batch_lib_path)) if batch_lib_path.is_file() else library
+        bfn = batch_library.nemochonk_expert_batch_forward
+        bfn.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ]
+        bfn.restype = None
+        self._cpu_moe_x = np.empty((512, 768), dtype=np.float32)
+        self._cpu_moe_out = np.empty((512, 768), dtype=np.float32)
+        return {
+            "mm": mm,
+            "tail": array,
+            "base": int(array.ctypes.data) if array is not None else int(mm.ctypes.data),
+            "tail_records": tail_records if array is not None else 0,
+            "full_base": int(mm.ctypes.data),
+            "record_bytes": record_bytes,
+            "prefixes": prefixes,
+            "fn": fn,
+            "batch_fn": bfn,
+            "act": np.empty(4096, dtype=np.float32),
+            "xi": np.empty(768, dtype=np.int8),
+            "ai": np.empty(4096, dtype=np.int8),
+            "out": np.empty(768, dtype=np.float32),
+        }
+
+    def _install_weight_component(self, component: str):
+        import tiiny_runtime
+
+        manifest = Path(self.config["weight_manifests"][component])
+        if not manifest.is_absolute():
+            manifest = self.model_dir / manifest
+        package = tiiny_runtime.WeightPackage(str(manifest))
+        package.install(self.weight_manager)
+        # Weight install streams tens of GB through host page cache; drop the
+        # clean pages so anonymous embedding/overflow tables are not swapped.
+        try:
+            fd = os.open(str(manifest.parent / "weights.bin"), os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        return package
+
+    def _uninstall_llm_weights(self) -> None:
+        if not self._llm_weights_installed:
+            return
+        for session in list(self._session_cache.values()) + list(self._mtp_sessions.values()):
+            session.close()
+        for session in list(self._prefill_sessions.values()) + list(self._verify_sessions.values()):
+            session.close()
+        self._session_cache = {}
+        self._run_cache = {}
+        self._shared_current = None
+        self._shared_past_len = None
+        self._cache_owners = set()
+        self._sparse_decode_ready = set()
+        self._sparse_decode_key = {}
+        self._prefill_started_keys: set[str] = set()
+        self._mtp_sessions = {}
+        self._mtp_prime_bound = False
+        self._verify_sessions = {}
+        self._verify_swaps = {}
+        self._prefill_sessions = {}
+        self._prefill_run_cache = {}
+        self._prefill_aliases = set()
+        self._prefill_saved = {}
+        self._prefill_started_keys.clear()
+        self._prefix_cache = OrderedDict()
+        self._prefix_cache_bytes = 0
+        self._prefill_dirty = False
+        if self._llm_weight_package is not None:
+            self._llm_weight_package.uninstall(self.weight_manager)
+            self._llm_weight_package.close()
+        self._llm_weight_package = None
+        self._llm_weights_installed = False
+
+    def _ensure_llm_weights(self) -> None:
+        if self._llm_weights_installed:
+            return
+        self._uninstall_vision_weights()
+        self._llm_weight_package = self._install_weight_component("llm")
+        if not self._embedding_resident:
+            self.embedding_weight = self.embedding_weight.clone()
+            self._embedding_resident = True
+        if not self._overflow_resident and self._int8 is not None and self._int8.get("tail") is not None:
+            self._int8["tail"][::4096].sum(dtype=np.uint64)
+            self._overflow_resident = True
+        self._llm_weights_installed = True
+
+    def _uninstall_vision_weights(self) -> None:
+        for session in list(self._vision_cache.values()):
+            session.close()
+        self._vision_cache = {}
+        if self._vision_weight_package is not None:
+            self._vision_weight_package.uninstall(self.weight_manager)
+            self._vision_weight_package.close()
+        self._vision_weight_package = None
+        self._vision_weights_installed = False
+
+    def _ensure_vision_weights(self) -> None:
+        if self._vision_weights_installed:
+            return
+        self._uninstall_llm_weights()
+        self._vision_weight_package = self._install_weight_component("vision_encoder")
+        self._vision_weights_installed = True
+
+    # ------------------------------------------------------------------
+    # session plumbing
+
+    def _open(
+        self,
+        key: str,
+        graph_map: dict[str, dict[str, str]],
+        cache: dict[str, Any],
+        *,
+        dummy_all_caches: bool = False,
+    ):
+        session = cache.get(key)
+        if session is None:
+            info = graph_map[key]
+            ports_path = self.model_dir / info["ports"]
+            dummy_inputs: tuple[str, ...] = ()
+            if dummy_all_caches:
+                metadata = json.loads((self.model_dir / info["ports"]).read_text(encoding="utf-8"))
+                dummy_inputs = tuple(
+                    name
+                    for name in metadata.get("inputs", ())
+                    if name.startswith(("key_cache", "value_cache", "indexer_key_cache"))
+                )
+            session = self.open_session(
+                self.model_dir / info["hmm"],
+                ports_path=ports_path,
+                dummy_inputs=dummy_inputs,
+            )
+            cache[key] = session
+        return session
+
+    @staticmethod
+    def _cache_owner_for(name: str, key: str) -> str | None:
+        if name in ("key_cache", "value_cache", "indexer_key_cache") and key.startswith("mtp"):
+            return "mtp_pre"
+        if name.startswith(("key_cache_", "value_cache_", "indexer_key_cache_")):
+            index = name.rsplit("_", 1)[-1]
+            return "t02" if index == "36" else "cpre"
+        return None
+
+    def _bind_shared_caches(self, key: str, session) -> None:
+        names = session.logical_input_names if hasattr(session, "logical_input_names") else session.input_names
+        for name in names:
+            owner = self._cache_owner_for(name, key)
+            if owner is None or owner not in self.llm_graphs:
+                continue
+            if key == owner:
+                if (owner, name) not in self._cache_owners:
+                    session.zero_input(name)
+                    self._cache_owners.add((owner, name))
+                session._bound_inputs.add(name)
+                continue
+            owner_session = self._llm(owner)
+            src = owner_session.model.get_dev_input(owner_session.port_map.resolve_input(name))
+            session.set_runtime_input(name, src)
+
+    def _llm(self, key: str):
+        session = self._session_cache.get(key)
+        if session is None:
+            session = self._open(
+                key,
+                self.llm_graphs,
+                self._session_cache,
+                dummy_all_caches=key not in ("cpre", "t02"),
+            )
+            kind = self._graph_kind.get(key)
+            if kind == "gdp":
+                session.configure_state({"conv": "conv", "state": "state"})
+                session._bound_inputs.update(session._state_pairs)
+                session.zero_input("conv")
+                session.zero_input("state")
+            elif kind == "dsa":
+                pass
+            elif kind == "chunk":
+                info = self._chunk_info[key]
+                state_names = [n for i in info["gdp"] for n in (f"conv_{i}", f"state_{i}")]
+                session.configure_state({n: n for n in state_names})
+                session._bound_inputs.update(session._state_pairs)
+                for name in state_names:
+                    session.zero_input(name)
+            if session.has_input("current"):
+                dev = session.model
+                phys = session.port_map.resolve_input("current")
+                if self._shared_current is None:
+                    dev.set_input(phys, np.array([1], dtype=np.int32))
+                    self._shared_current = dev.get_dev_input(phys)
+                else:
+                    dev.set_dev_input(phys, self._shared_current)
+            if session.has_input("past_len"):
+                dev = session.model
+                phys = session.port_map.resolve_input("past_len")
+                if self._shared_past_len is None:
+                    dev.set_input(phys, np.zeros((1,), dtype=np.int32))
+                    self._shared_past_len = dev.get_dev_input(phys)
+                else:
+                    dev.set_dev_input(phys, self._shared_past_len)
+            self._bind_shared_caches(key, session)
+        return session
+
+    def _mtp(self, key: str):
+        session = self._mtp_sessions.get(key)
+        if session is None:
+            session = self._open(
+                key, self.llm_graphs, self._mtp_sessions, dummy_all_caches=key != "mtp_pre"
+            )
+            if key == "mtp_pre":
+                for cache_name in ("key_cache", "value_cache"):
+                    session.zero_input(cache_name)
+                    session._bound_inputs.add(cache_name)
+        return session
+
+    def _vision(self, key: str):
+        graph_map = {"v": self.vision_graphs}
+        return self._open(key, graph_map["v"], self._vision_cache)
+
+    def _run(self, key: str, inputs: dict[str, torch.Tensor], outputs: tuple[str, ...] | None = None):
+        entry = self._run_cache.get(key)
+        if entry is None:
+            session = self._llm(key)
+            port_map = session.port_map
+            entry = (session, session.model, port_map.input_map, port_map.output_map)
+            self._run_cache[key] = entry
+        session, model, in_map, out_map = entry
+        for name, value in inputs.items():
+            if name == "current" or (name == "past_len" and key not in ("cpre", "cpre_sparse")):
+                continue
+            if isinstance(value, torch.Tensor):
+                array = value.detach().numpy()
+                if not array.flags.c_contiguous:
+                    array = np.ascontiguousarray(array)
+            else:
+                array = value
+            model.set_input(in_map.get(name, name), array)
+        start = time.perf_counter()
+        session.run()
+        session.sync()
+        session.kernel_seconds = time.perf_counter() - start
+        names = outputs or tuple(out_map)
+        return {
+            name: torch.from_numpy(model.get_output(out_map[name]).numpy())
+            for name in names
+        }
+
+    def _sparse_scan_tag(self, context_end: int) -> str:
+        for tag, limit in zip(("_4k", "_16k", "_64k"), self.dsa_scan_buckets, strict=True):
+            if context_end <= limit:
+                return tag
+        return ""
+
+    def _sparse_graph_key(self, base: str, context_end: int) -> str:
+        key = f"{base}{self._sparse_scan_tag(context_end)}"
+        return key if key in self.llm_graphs else base
+
+    def _activate_sparse_decode(self, sparse_key: str, dense_key: str) -> None:
+        if sparse_key in self._sparse_decode_ready:
+            return
+        self._sparse_decode_ready.add(sparse_key)
+        sparse = self._llm(sparse_key)
+        source_key = self._sparse_decode_key.get(dense_key, dense_key)
+        source = self._llm(source_key)
+        names = sparse.logical_input_names if hasattr(sparse, "logical_input_names") else sparse.input_names
+        for name in names:
+            if name.startswith(("conv_", "state_")) or name in ("conv", "state"):
+                sparse.set_runtime_input(
+                    name, source.model.get_dev_input(source.port_map.resolve_input(name))
+                )
+        self._sparse_decode_key[dense_key] = sparse_key
+
+    def _tail_run(
+        self,
+        key: str,
+        aliases: dict[str, tuple[str, str]],
+        inputs: dict[str, torch.Tensor],
+        outputs: tuple[str, ...],
+    ) -> dict[str, torch.Tensor]:
+        entry = self._run_cache.get(key)
+        if entry is None:
+            session = self._llm(key)
+            port_map = session.port_map
+            entry = (session, session.model, port_map.input_map, port_map.output_map)
+            self._run_cache[key] = entry
+        session, model, in_map, out_map = entry
+        for input_name, (source_key, source_output) in aliases.items():
+            source = self._llm(source_key)
+            model.set_dev_input(
+                in_map.get(input_name, input_name),
+                source.model.get_dev_output(source.port_map.resolve_output(source_output)),
+            )
+        for name, value in inputs.items():
+            if name == "current" or (name == "past_len" and key not in ("cpre", "cpre_sparse")):
+                continue
+            if isinstance(value, torch.Tensor):
+                array = value.detach().numpy()
+                if not array.flags.c_contiguous:
+                    array = np.ascontiguousarray(array)
+            else:
+                array = value
+            model.set_input(in_map.get(name, name), array)
+        start = time.perf_counter()
+        session.run()
+        session.sync()
+        session.kernel_seconds = time.perf_counter() - start
+        return {
+            name: torch.from_numpy(model.get_output(out_map[name]).numpy())
+            for name in outputs
+        }
+
+    def _run_mtp(self, key: str, inputs: dict[str, torch.Tensor], outputs: tuple[str, ...]):
+        session = self._mtp(key)
+        result = session.run_named(inputs, outputs=outputs)
+        return {name: result[name] for name in outputs}
+
+    def _reset_caches(self) -> None:
+        self._close_verify_sessions()
+        self._caches = {f"b{block_idx:02d}": {} for block_idx, _, _, _, _ in BLOCKS}
+        for key, session in self._session_cache.items():
+            kind = self._graph_kind.get(key)
+            if kind == "gdp":
+                session.zero_input("conv")
+                session.zero_input("state")
+            elif kind == "dsa":
+                pass
+            elif kind == "chunk":
+                info = self._chunk_info[key]
+                for i in info["gdp"]:
+                    session.zero_input(f"conv_{i}")
+                    session.zero_input(f"state_{i}")
+        for owner in ("cpre", "t02"):
+            session = self._session_cache.get(owner)
+            if session is None:
+                continue
+            names = session.logical_input_names if hasattr(session, "logical_input_names") else session.input_names
+            for name in names:
+                if self._cache_owner_for(name, owner) == owner and name.startswith(
+                    ("key_cache_", "value_cache_", "indexer_key_cache_")
+                ):
+                    session.zero_input(name)
+        self._mtp_caches = {}
+        self.position = 0
+        self.dsa_position = 0
+        self.mtp_position = 0
+        self._current_tensor = torch.tensor([1], dtype=torch.int32)
+        self._past_len_tensor = torch.zeros((1,), dtype=torch.int32)
+
+    # ------------------------------------------------------------------
+    # chunked prefill
+
+    _PREFILL_TRANSIENT_INPUTS = {
+        "streams",
+        "current_len",
+        "linear_mask",
+        "past_len",
+        "latent",
+        "shared",
+        "probabilities",
+        "selected_experts",
+    }
+
+    def _zero_buffer(self, session, name: str) -> None:
+        shape = tuple(session.input_shape(name))
+        dtype = session.input_dtype(name)
+        key = (shape, str(dtype))
+        array = self._zero_buffers.get(key)
+        if array is None:
+            array = np.zeros(shape, dtype=torch.empty((), dtype=dtype).numpy().dtype)
+            self._zero_buffers[key] = array
+        session.model.set_input(name, array)
+
+    _PREFILL_PAIRS = {
+        "pt33_pre": {"conv_33": "conv", "state_33": "save_state_33"},
+        "pt33_post_34_pre": {"conv_34": "conv", "state_34": "save_state_34"},
+        "pt34_post_35_36_pre": {"conv_35": "conv", "state_35": "save_state_35"},
+        "pt36_post_37_pre": {"conv_37": "conv", "state_37": "save_state_37"},
+        "pt37_post_38_39_head": {
+            "conv_38": "conv_38",
+            "conv_39": "conv_39",
+            "state_38": "save_state_38",
+            "state_39": "save_state_39",
+        },
+    }
+
+    @staticmethod
+    def _prefill_base_key(key: str) -> str:
+        for tag in ("_4k", "_16k", "_64k"):
+            key = key.removesuffix(tag)
+        return key.removesuffix("_sparse").removesuffix("_512")
+
+    def _prefill_pairs(self, key: str) -> dict[str, str]:
+        base_key = self._prefill_base_key(key)
+        if base_key == "ppre":
+            pairs = {}
+            for i in range(33):
+                if BLOCKS[i][1] == "gdp":
+                    pairs[f"conv_{i}"] = f"conv_{i}"
+                    pairs[f"state_{i}"] = f"save_state_{i}"
+            return pairs
+        return dict(self._PREFILL_PAIRS.get(base_key, {}))
+
+    def _prefill_persistent_names(self, session, pairs: dict[str, str]) -> list[str]:
+        names: list[str] = []
+        for name in session.input_names:
+            if name in self._PREFILL_TRANSIENT_INPUTS:
+                continue
+            if name in pairs or name.startswith("state_"):
+                names.append(name)
+            elif name in ("conv", "state"):
+                names.append(name)
+        return names
+
+    def _close_decode_sessions(self, *, preserve_shared_caches: bool = False) -> None:
+        keep = {"cpre", "t02"} if preserve_shared_caches else set()
+        for key, session in list(self._session_cache.items()):
+            if key in keep:
+                continue
+            session.close()
+            self._session_cache.pop(key, None)
+            self._run_cache.pop(key, None)
+        closed = [key for key in self._sparse_decode_ready if key not in keep and key not in self._session_cache]
+        for key in closed:
+            self._sparse_decode_ready.discard(key)
+        self._sparse_decode_key.clear()
+        if not preserve_shared_caches:
+            # Prefill/verify sessions alias the owner cache device buffers; they
+            # must close before the owners so those cache allocations are freed.
+            self._close_verify_sessions()
+            for session in list(self._prefill_sessions.values()):
+                session.close()
+            self._prefill_sessions = {}
+            self._prefill_run_cache = {}
+            self._prefill_aliases = set()
+            self._prefill_started_keys.clear()
+            self._session_cache = {}
+            self._run_cache = {}
+            self._shared_current = None
+            self._shared_past_len = None
+            self._cache_owners = set()
+            self._sparse_decode_ready = set()
+
+    def _prefill_open_session(self, key: str):
+        is_new = key not in self._prefill_sessions
+        session = self._open(
+            key, self.llm_graphs, self._prefill_sessions, dummy_all_caches=True
+        )
+        pairs = self._prefill_pairs(key)
+        if is_new and pairs:
+            session.configure_state(pairs)
+            session._bound_inputs.update(pairs)
+        if "probe" in session.input_names and (is_new or "probe" not in session._bound_inputs):
+            if self._prefill_probe is None:
+                self._prefill_probe = np.tile(np.eye(128, dtype=np.float16), (24, 1, 1)).reshape(
+                    1, 24, 2, 64, 128
+                ).copy()
+            session.model.set_input(session.port_map.resolve_input("probe"), self._prefill_probe)
+            session._bound_inputs.add("probe")
+        persistent = self._prefill_persistent_names(session, pairs)
+        base_key = self._prefill_base_key(key)
+        first_run = key not in self._prefill_started_keys
+        if pairs and first_run:
+            saved_pairs = {
+                name: self._prefill_saved[(base_key, name)]
+                for name in pairs
+                if (base_key, name) in self._prefill_saved
+            }
+            if saved_pairs:
+                # Switching scan bucket opens a fresh session: seed its
+                # device recurrent pair buffers from the previous chunk.
+                session.reset_state()
+                for name, saved in saved_pairs.items():
+                    session.model.set_input(
+                        session.port_map.resolve_input(name), np.ascontiguousarray(saved)
+                    )
+            else:
+                # Recurrent conv/state pairs rotate in device buffers between
+                # chunks; only the first chunk of a request needs zeroed state.
+                session.reset_state()
+        self._prefill_started_keys.add(key)
+        for name in persistent:
+            if name in pairs:
+                session._bound_inputs.add(name)
+                continue
+            saved = self._prefill_saved.get((base_key, name))
+            if saved is not None:
+                session.model.set_input(session.port_map.resolve_input(name), np.ascontiguousarray(saved))
+            else:
+                self._zero_buffer(session, name)
+            session._bound_inputs.add(name)
+        self._bind_shared_caches(key, session)
+        return session, pairs, persistent
+
+    def _prefill_save_states(self, key: str, session, pairs: dict[str, str], persistent: list[str]) -> None:
+        base_key = self._prefill_base_key(key)
+        for name in persistent:
+            if name in pairs:
+                output_name = pairs[name]
+            elif name.startswith("state_"):
+                output_name = f"save_{name}"
+            elif name.startswith("key_cache_"):
+                output_name = f"save_{name}"
+            elif name.startswith("value_cache_"):
+                output_name = f"save_{name}"
+            else:
+                output_name = f"save_{name}"
+            tensor = session.output(output_name)
+            self._prefill_saved[(base_key, name)] = np.array(tensor.detach().numpy(), copy=True)
+
+    def _prefill_start(self, key: str, inputs: dict[str, torch.Tensor], aliases=None):
+        session, pairs, persistent = self._prefill_open_session(key)
+        for name, value in inputs.items():
+            if isinstance(value, torch.Tensor):
+                array = value.detach().numpy()
+                if not array.flags.c_contiguous:
+                    array = np.ascontiguousarray(array)
+            else:
+                array = value
+            session.model.set_input(session.port_map.resolve_input(name), array)
+        if aliases:
+            for input_name, (source_session, source_output) in aliases.items():
+                dst_phys = session.port_map.resolve_input(input_name)
+                src_phys = source_session.port_map.resolve_output(source_output)
+                session.model.set_dev_input(dst_phys, source_session.model.get_dev_output(src_phys))
+        return key, session, pairs, persistent
+
+    def _prefill_finish(self, handle, outputs: tuple[str, ...]) -> dict[str, torch.Tensor]:
+        key, session, pairs, persistent = handle
+        session.run()
+        session.sync()
+        self._prefill_save_states(key, session, pairs, persistent)
+        return {
+            name: torch.from_numpy(session.output(name).detach().numpy())
+            for name in outputs
+        }
+
+    @staticmethod
+    def _prefill_close(handle) -> None:
+        # Prefill sessions are persistent and reused across chunks/requests;
+        # they are closed when LLM weights are unloaded.
+        return None
+
+    def _run_prefill(
+        self, key: str, inputs: dict[str, torch.Tensor], outputs: tuple[str, ...]
+    ) -> dict[str, torch.Tensor]:
+        handle = self._prefill_start(key, inputs)
+        try:
+            return self._prefill_finish(handle, outputs)
+        finally:
+            self._prefill_close(handle)
+
+    def _prefill_moe_inputs_batch(
+        self,
+        prefix: str,
+        latent: torch.Tensor,
+        scores: torch.Tensor,
+        indices: torch.Tensor,
+        valid_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        s = latent.shape[1]
+        resident = self._resident_for(prefix)
+        routing = np.zeros((1, s, resident), dtype=np.float16)
+        overflow = np.zeros((1, s, 768), dtype=np.float16)
+        if valid_len <= 0:
+            return torch.from_numpy(routing), torch.from_numpy(overflow)
+        latent_np = latent.detach().numpy()
+        scores_np = scores.detach().numpy()
+        indices_np = indices.detach().numpy()
+        selected = indices_np[0, :valid_len].astype(np.int64, copy=False)
+        score_values = scores_np[0, :valid_len]
+        gathered = np.take_along_axis(score_values, selected, axis=1).astype(np.float32)
+        denom = np.maximum(gathered.sum(axis=1, keepdims=True), 1e-12)
+        weights = gathered / denom * np.float32(self.routed_scale)
+        resident_mask = selected < resident
+        overflow_mask = ~resident_mask
+        rows_r, cols_r = np.nonzero(resident_mask)
+        routing[0, rows_r, selected[rows_r, cols_r]] = weights[rows_r, cols_r]
+        if overflow_mask.any():
+            ov_rows, ov_slots = np.nonzero(overflow_mask)
+            ov_ids = selected[ov_rows, ov_slots]
+            ov_weights = weights[ov_rows, ov_slots]
+            int8 = self._int8
+            if int8 is not None and prefix in int8["prefixes"]:
+                overflow_rows = np.zeros((valid_len, 768), dtype=np.float32)
+                rows1, cols1, rows2, cols2 = 4096, 768, 768, 4096
+                bfn = int8["batch_fn"]
+                batch_x = np.empty((512, cols1), dtype=np.float32)
+                batch_out = np.empty((512, rows2), dtype=np.float32)
+                uniq, inverse = np.unique(ov_ids, return_inverse=True)
+                order = np.argsort(inverse, kind="stable")
+                boundaries = np.searchsorted(inverse[order], np.arange(len(uniq) + 1))
+                for group_index, global_id in enumerate(uniq.tolist()):
+                    positions = order[boundaries[group_index] : boundaries[group_index + 1]]
+                    for offset in range(0, len(positions), 512):
+                        piece = positions[offset : offset + 512]
+                        m = len(piece)
+                        tokens = ov_rows[piece]
+                        group_weights = ov_weights[piece]
+                        np.copyto(batch_x[:m], latent_np[0, tokens], casting="unsafe")
+                        outbuf = batch_out[:m]
+                        rec = self._int8_record(prefix, global_id)
+                        bfn(
+                            rec,
+                            rec + 6291456,
+                            rows1,
+                            cols1,
+                            rec + 3145728,
+                            rec + 6291456 + 16384,
+                            rows2,
+                            cols2,
+                            batch_x.ctypes.data,
+                            m,
+                            outbuf.ctypes.data,
+                        )
+                        overflow_rows[tokens] += outbuf * group_weights[:, None]
+                overflow[0, :valid_len] = overflow_rows.astype(np.float16)
+            else:
+                for row, global_id, weight in zip(ov_rows, ov_ids, ov_weights, strict=True):
+                    expert = self._overflow_expert(prefix, int(global_id), latent_np[0, int(row)])
+                    overflow[0, int(row)] += (
+                        expert.detach().numpy().reshape(768).astype(np.float32) * float(weight)
+                    ).astype(np.float16)
+        return torch.from_numpy(routing), torch.from_numpy(overflow)
+
+    def _prefill_chunks(self, total: int) -> list[int]:
+        s = self.prefill_length
+        if total <= s:
+            return [total]
+        chunks: list[int] = []
+        remaining = total
+        while remaining > s:
+            size = s
+            if remaining - size in (1, 2, 3):
+                size = remaining - 4
+            chunks.append(size)
+            remaining -= size
+        chunks.append(remaining)
+        return chunks
+
+    def _prefill_prompt(
+        self,
+        token_embeds: list[torch.Tensor],
+        *,
+        need_all_hidden: bool = False,
+        greedy: bool = False,
+        token_ids: list[int] | None = None,
+        handoff: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        s = self.prefill_length
+        total = len(token_embeds)
+        self._ensure_llm_weights()
+        # Keep the shared-cache owner sessions open across requests; _reset_caches
+        # zeroes their caches/states before each prefill.
+        self._close_decode_sessions(preserve_shared_caches=True)
+        self._prefill_saved.clear()
+        self._prefill_started_keys.clear()
+        past = 0
+        dsa_past = 0
+        hidden_parts: list[torch.Tensor] = []
+        logits: torch.Tensor | None = None
+        cache_entry = self._prefix_cache_lookup(token_ids) if token_ids is not None else None
+        if cache_entry is not None:
+            past = int(cache_entry["length"])
+            dsa_past = int(cache_entry["dsa_past"])
+            self._prefill_saved = dict(cache_entry["saved"])
+            hidden_parts.append(torch.from_numpy(cache_entry["hidden"]))
+            if past == total:
+                self.position = total
+                self.dsa_position = dsa_past
+                if handoff:
+                    self._handoff_prefill()
+                cached_logits = torch.from_numpy(cache_entry["logits"])
+                hidden = torch.from_numpy(cache_entry["hidden"]) if need_all_hidden else torch.from_numpy(
+                    cache_entry["hidden"][:, -1:]
+                )
+                if greedy:
+                    argmax = torch.tensor([[int(cache_entry["argmax"])]], dtype=torch.int32)
+                    return argmax, hidden
+                return cached_logits, hidden
+        plan: list[tuple[int, int, bool]] = []
+        cursor = past
+        while cursor < total:
+            left = total - cursor
+            dense_left = min(left, max(0, self.dsa_dense_limit - cursor))
+            if dense_left > 0:
+                if dense_left >= 192 and "ppre_512" in self.llm_graphs:
+                    size = min(512, dense_left)
+                    plan.append((512, size, True, ""))
+                else:
+                    size = min(s, dense_left)
+                    plan.append((s, size, True, ""))
+            else:
+                size = min(s, left)
+                plan.append((s, size, False, self._sparse_scan_tag(cursor + size)))
+            cursor += size
+        for bucket_len, chunk_len, dense_chunk, sparse_tag in plan:
+            large_bucket = bucket_len == 512 and dense_chunk
+            suffix = "_512" if large_bucket else ""
+            streams = torch.zeros((1, bucket_len, 3072), dtype=torch.float16)
+            if chunk_len == bucket_len:
+                chunk_embeds = torch.stack(token_embeds[past : past + chunk_len], dim=1).reshape(1, bucket_len, 3072)
+                streams.copy_(chunk_embeds)
+            else:
+                chunk_embeds = torch.cat(
+                    [e.reshape(1, 1, 3072) for e in token_embeds[past : past + chunk_len]], dim=1
+                )
+                streams[:, :chunk_len] = chunk_embeds
+            streams = streams.repeat(1, 1, 3)
+            linear_mask = np.zeros((1, bucket_len), dtype=np.float16)
+            linear_mask[0, :chunk_len] = 1.0
+            current_len = torch.tensor([chunk_len], dtype=torch.int32)
+            past_len = torch.tensor([dsa_past], dtype=torch.int32)
+            ppre_key = (
+                "ppre_512"
+                if large_bucket
+                else ("ppre" if dense_chunk else f"ppre_sparse{sparse_tag}")
+            )
+            streams = self._run_prefill(
+                ppre_key,
+                {
+                    "streams": streams,
+                    "current_len": current_len,
+                    "linear_mask": linear_mask,
+                    "past_len": past_len,
+                },
+                ("streams",),
+            )["streams"]
+
+            def handoff_outputs(handle):
+                streams_h = handle[1].output("streams")
+                shared_h = handle[1].output("shared")
+                self._prefill_close(handle)
+                return streams_h, shared_h
+
+            h_pre = self._prefill_start(
+                f"pt33_pre{suffix}",
+                {"streams": streams, "current_len": current_len, "linear_mask": linear_mask},
+            )
+            pre33 = self._prefill_finish(h_pre, ("latent", "indices", "weights"))
+            latent = self._cpu_moe_weighted(
+                BLOCKS[33][4] or "", pre33["latent"], pre33["indices"], pre33["weights"], chunk_len
+            )
+            streams_h, shared_h = handoff_outputs(h_pre)
+            h_post34 = self._prefill_start(
+                f"pt33_post_34_pre{suffix}",
+                {
+                    "streams": streams_h,
+                    "shared": shared_h,
+                    "latent": latent,
+                    "current_len": current_len,
+                    "linear_mask": linear_mask,
+                },
+            )
+            next34 = self._prefill_finish(h_post34, ("latent", "indices", "weights"))
+            h_pre = h_post34
+            latent = self._cpu_moe_weighted(
+                BLOCKS[34][4] or "", next34["latent"], next34["indices"], next34["weights"], chunk_len
+            )
+            streams_h, shared_h = handoff_outputs(h_pre)
+            post3536_key = (
+                f"pt34_post_35_36_pre{suffix}"
+                if dense_chunk
+                else f"pt34_post_35_36_pre_sparse{sparse_tag}"
+            )
+            h_post36 = self._prefill_start(
+                post3536_key,
+                {
+                    "streams": streams_h,
+                    "shared": shared_h,
+                    "latent": latent,
+                    "current_len": current_len,
+                    "linear_mask": linear_mask,
+                    "past_len": past_len,
+                },
+            )
+            next36 = self._prefill_finish(h_post36, ("latent", "indices", "weights"))
+            h_pre = h_post36
+            latent = self._cpu_moe_weighted(
+                BLOCKS[36][4] or "", next36["latent"], next36["indices"], next36["weights"], chunk_len
+            )
+            streams_h, shared_h = handoff_outputs(h_pre)
+            h_post37 = self._prefill_start(
+                f"pt36_post_37_pre{suffix}",
+                {
+                    "streams": streams_h,
+                    "shared": shared_h,
+                    "latent": latent,
+                    "current_len": current_len,
+                    "linear_mask": linear_mask,
+                },
+            )
+            next37 = self._prefill_finish(h_post37, ("latent", "indices", "weights"))
+            h_pre = h_post37
+            latent = self._cpu_moe_weighted(
+                BLOCKS[37][4] or "", next37["latent"], next37["indices"], next37["weights"], chunk_len
+            )
+            streams_h, shared_h = handoff_outputs(h_pre)
+            last_chunk = past + chunk_len == total
+            final_requested = ("argmax", "logits", "hidden") if (last_chunk and greedy) else ("logits", "hidden")
+            h_head = self._prefill_start(
+                f"pt37_post_38_39_head{suffix}",
+                {
+                    "streams": streams_h,
+                    "shared": shared_h,
+                    "latent": latent,
+                    "current_len": current_len,
+                    "linear_mask": linear_mask,
+                },
+            )
+            try:
+                final = self._prefill_finish(h_head, final_requested)
+            finally:
+                self._prefill_close(h_head)
+            hidden_parts.append(final["hidden"][:, :chunk_len])
+            if "argmax" in final:
+                logits = final["argmax"]
+            elif last_chunk:
+                logits = final["logits"]
+            past += chunk_len
+            dsa_past += chunk_len
+            if token_ids is not None and past > 0:
+                self._prefix_cache_store(
+                    token_ids, past, dsa_past, hidden_parts, final["logits"]
+                )
+        self.position = total
+        self.dsa_position = dsa_past
+        if handoff:
+            self._handoff_prefill()
+        hidden = torch.cat(hidden_parts, dim=1) if need_all_hidden else hidden_parts[-1][:, -1:]
+        assert logits is not None
+        return logits, hidden
+
+    @staticmethod
+    def _prefix_digest(token_ids: list[int]) -> bytes:
+        return hashlib.blake2b(np.asarray(token_ids, dtype=np.int32).tobytes(), digest_size=16).digest()
+
+    def _prefix_cache_lookup(self, token_ids: list[int]) -> dict[str, Any] | None:
+        if self._disable_prefix_cache or not self._prefix_cache:
+            return None
+        lengths = sorted({int(entry["length"]) for entry in self._prefix_cache.values()}, reverse=True)
+        for length in lengths:
+            if length > len(token_ids):
+                continue
+            remaining = len(token_ids) - length
+            if 0 < remaining < 4:
+                continue
+            digest = self._prefix_digest(token_ids[:length])
+            entry = self._prefix_cache.get(digest)
+            if entry is not None and int(entry["length"]) == length:
+                self._prefix_cache.move_to_end(digest)
+                return entry
+        return None
+
+    def _prefix_cache_store(
+        self,
+        token_ids: list[int],
+        length: int,
+        dsa_past: int,
+        hidden_parts: list[torch.Tensor],
+        logits: torch.Tensor,
+    ) -> None:
+        if self._disable_prefix_cache:
+            return
+        digest = self._prefix_digest(token_ids[:length])
+        hidden = torch.cat(hidden_parts, dim=1).detach().numpy()
+        logits_np = logits.detach().numpy().astype(np.float16, copy=True)
+        argmax = int(np.argmax(logits_np.reshape(-1).astype(np.float32)))
+        entry = {
+            "length": length,
+            "dsa_past": dsa_past,
+            "saved": dict(self._prefill_saved),
+            "hidden": hidden,
+            "logits": logits_np,
+            "argmax": argmax,
+        }
+        size = sum(getattr(v, "nbytes", 0) for v in entry["saved"].values())
+        size += hidden.nbytes + logits_np.nbytes
+        if digest in self._prefix_cache:
+            self._prefix_cache_bytes -= int(self._prefix_cache[digest].get("bytes", 0))
+            del self._prefix_cache[digest]
+        entry["bytes"] = size
+        self._prefix_cache[digest] = entry
+        self._prefix_cache_bytes += size
+        while self._prefix_cache and self._prefix_cache_bytes > self._prefix_cache_limit:
+            _, evicted = self._prefix_cache.popitem(last=False)
+            self._prefix_cache_bytes -= int(evicted.get("bytes", 0))
+
+    def _handoff_prefill(self) -> None:
+        saved = self._prefill_saved
+
+        def restore(session, mapping: dict[str, tuple[str, str]]) -> None:
+            for input_name, (source_key, source_name) in mapping.items():
+                array = saved.get((source_key, source_name))
+                if array is None:
+                    continue
+                session.set_input(input_name, torch.from_numpy(np.ascontiguousarray(array)))
+
+        cpre = self._llm("cpre")
+        cpre_map: dict[str, tuple[str, str]] = {}
+        for i in range(33):
+            if BLOCKS[i][1] == "gdp":
+                cpre_map[f"conv_{i}"] = ("ppre", f"conv_{i}")
+                cpre_map[f"state_{i}"] = ("ppre", f"state_{i}")
+        restore(cpre, cpre_map)
+        restore(self._llm("b33_pre"), {
+            "conv": ("pt33_pre", "conv_33"),
+            "state": ("pt33_pre", "state_33"),
+        })
+        restore(self._llm("t01"), {
+            "conv_34": ("pt33_post_34_pre", "conv_34"),
+            "state_34": ("pt33_post_34_pre", "state_34"),
+        })
+        restore(self._llm("t02"), {
+            "conv_35": ("pt34_post_35_36_pre", "conv_35"),
+            "state_35": ("pt34_post_35_36_pre", "state_35"),
+        })
+        restore(self._llm("t03"), {
+            "conv_37": ("pt36_post_37_pre", "conv_37"),
+            "state_37": ("pt36_post_37_pre", "state_37"),
+        })
+        restore(self._llm("t04"), {
+            "conv_38": ("pt37_post_38_39_head", "conv_38"),
+            "state_38": ("pt37_post_38_39_head", "state_38"),
+            "conv_39": ("pt37_post_38_39_head", "conv_39"),
+            "state_39": ("pt37_post_38_39_head", "state_39"),
+        })
+
+    def _reset_decode_dsa_caches(self) -> None:
+        for key in ("cpre", "t02"):
+            session = self._session_cache.get(key)
+            if session is None:
+                continue
+            info = self._chunk_info.get(key, {})
+            for index in info.get("dsa", ()):  # type: ignore[union-attr]
+                session.zero_input(f"key_cache_{index}")
+                session.zero_input(f"value_cache_{index}")
+
+    def _reset_mtp_window(self) -> None:
+        session = self._mtp_sessions.get("mtp_pre")
+        if session is not None:
+            session.zero_input("key_cache")
+            session.zero_input("value_cache")
+        self.mtp_position = 0
+
+    # ------------------------------------------------------------------
+    # CPU overflow experts
+
+    def _overflow_weight(self, prefix: str, expert: int) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (prefix, expert)
+        pair = self._overflow_cache.get(key)
+        if pair is None:
+            if self._overflow_handle is None:
+                raise FileNotFoundError(f"Missing overflow expert asset: {self._overflow_path}")
+            weights: list[torch.Tensor] = []
+            for proj in ("w1", "w2"):
+                base = f"{prefix}.experts.{expert}.{proj}"
+                packed = self._overflow_handle.get_tensor(f"{base}.weight").numpy()
+                scales = self._overflow_handle.get_tensor(f"{base}.weight_scale").numpy()
+                decoded = dequantize_mxfp4(packed, scales, out_dtype=np.float32)
+                weights.append(torch.from_numpy(decoded).to(torch.bfloat16).contiguous())
+            pair = (weights[0], weights[1])
+            self._overflow_cache[key] = pair
+            if len(self._overflow_cache) > self._overflow_cache_limit:
+                self._overflow_cache.popitem(last=False)
+        return pair
+
+    def _int8_record(self, prefix: str, expert: int) -> int:
+        int8 = self._int8
+        if int8 is None or prefix not in int8["prefixes"]:
+            raise RuntimeError(f"missing int8 expert asset for {prefix}")
+        first, count, base_record = int8["prefixes"][prefix]
+        if not first <= expert < first + count:
+            raise KeyError(f"int8 expert {expert} not in [{first}, {first + count}) for {prefix}")
+        record = base_record + expert - first
+        if record < int8["tail_records"]:
+            return int8["base"] + record * int8["record_bytes"]
+        return int8["full_base"] + record * int8["record_bytes"]
+
+    def _int8_expert(self, prefix: str, expert: int, latent: torch.Tensor) -> torch.Tensor:
+        int8 = self._int8
+        rec = self._int8_record(prefix, expert)
+        latent_np = latent.detach().numpy() if isinstance(latent, torch.Tensor) else np.asarray(latent)
+        x = np.ascontiguousarray(latent_np.reshape(768), dtype=np.float32)
+        act, xi, ai, out = int8["act"], int8["xi"], int8["ai"], int8["out"]
+        int8["fn"](
+            rec,
+            rec + 6291456,
+            4096,
+            768,
+            rec + 3145728,
+            rec + 6291456 + 16384,
+            768,
+            4096,
+            x.ctypes.data,
+            act.ctypes.data,
+            xi.ctypes.data,
+            ai.ctypes.data,
+            out.ctypes.data,
+        )
+        np.copyto(int8["out_fp16"].reshape(768), out, casting="unsafe")
+        return self._overflow_out
+
+    def _int8_experts_weighted(
+        self,
+        prefix: str,
+        latent: torch.Tensor | np.ndarray,
+        selected: list[int],
+        weights: list[float],
+    ) -> torch.Tensor:
+        int8 = self._int8
+        latent_np = latent.detach().numpy() if isinstance(latent, torch.Tensor) else np.asarray(latent)
+        x = np.ascontiguousarray(latent_np.reshape(768), dtype=np.float32)
+        act, xi, ai, out = int8["act"], int8["xi"], int8["ai"], int8["out"]
+        acc = np.zeros(768, dtype=np.float32)
+        for global_id, weight in zip(selected, weights, strict=True):
+            rec = self._int8_record(prefix, int(global_id))
+            int8["fn"](
+                rec,
+                rec + 6291456,
+                4096,
+                768,
+                rec + 3145728,
+                rec + 6291456 + 16384,
+                768,
+                4096,
+                x.ctypes.data,
+                act.ctypes.data,
+                xi.ctypes.data,
+                ai.ctypes.data,
+                out.ctypes.data,
+            )
+            acc += out * np.float32(weight)
+        np.copyto(int8["out_fp16"].reshape(768), acc, casting="unsafe")
+        return self._overflow_out
+
+    def _cpu_moe_weighted(
+        self,
+        prefix: str,
+        latent: torch.Tensor,
+        indices: torch.Tensor,
+        weights: torch.Tensor,
+        valid_len: int,
+    ) -> torch.Tensor:
+        int8 = self._int8
+        if int8 is None:
+            raise RuntimeError("missing int8 expert asset")
+        latent_np = latent.detach().numpy()
+        idx_np = indices.detach().numpy()
+        w_np = weights.detach().numpy()
+        top_k = idx_np.shape[-1]
+        selected = idx_np[0, :valid_len].reshape(-1).astype(np.int64, copy=False)
+        row_ids = np.repeat(np.arange(valid_len, dtype=np.int64), top_k)
+        weight_values = w_np[0, :valid_len].reshape(-1).astype(np.float32, copy=False)
+        acc = np.zeros((valid_len, 768), dtype=np.float32)
+        if selected.size:
+            order = np.argsort(selected, kind="stable")
+            sorted_ids = selected[order]
+            bounds = np.flatnonzero(np.r_[True, sorted_ids[1:] != sorted_ids[:-1], True])
+            xbuf = self._cpu_moe_x
+            obuf = self._cpu_moe_out
+            for b in range(len(bounds) - 1):
+                global_id = int(sorted_ids[bounds[b]])
+                positions = order[bounds[b] : bounds[b + 1]]
+                rec = self._int8_record(prefix, global_id)
+                for start in range(0, positions.size, 512):
+                    pos = positions[start : start + 512]
+                    m = int(pos.size)
+                    rows = row_ids[pos]
+                    np.copyto(xbuf[:m], latent_np[0, rows], casting="unsafe")
+                    if m == 1:
+                        int8["fn"](
+                            rec,
+                            rec + 6291456,
+                            4096,
+                            768,
+                            rec + 3145728,
+                            rec + 6291456 + 16384,
+                            768,
+                            4096,
+                            xbuf.ctypes.data,
+                            int8["act"].ctypes.data,
+                            int8["xi"].ctypes.data,
+                            int8["ai"].ctypes.data,
+                            obuf.ctypes.data,
+                        )
+                    else:
+                        int8["batch_fn"](
+                            rec,
+                            rec + 6291456,
+                            4096,
+                            768,
+                            rec + 3145728,
+                            rec + 6291456 + 16384,
+                            768,
+                            4096,
+                            xbuf.ctypes.data,
+                            m,
+                            obuf.ctypes.data,
+                        )
+                    acc[rows] += obuf[:m] * weight_values[pos, None]
+        out = np.zeros((1, latent_np.shape[1], 768), dtype=np.float16)
+        # Match XH2 SSFP4 SATURATE semantics instead of overflowing to inf on cast.
+        np.clip(acc, -65504.0, 65504.0, out=acc)
+        np.copyto(out[0, :valid_len], acc, casting="unsafe")
+        return torch.from_numpy(out)
+
+    def _overflow_expert(self, prefix: str, expert: int, latent: torch.Tensor | np.ndarray) -> torch.Tensor:
+        if self._int8 is not None and prefix in self._int8["prefixes"]:
+            return self._int8_expert(prefix, expert, latent)
+        if not isinstance(latent, torch.Tensor):
+            latent = torch.from_numpy(np.asarray(latent))
+        w1, w2 = self._overflow_weight(prefix, expert)
+        x = latent.reshape(768).to(torch.bfloat16)
+        projected = torch.mv(w1, x)
+        clamped = 16.0 * torch.tanh(projected / 16.0)
+        activated = torch.relu(clamped).square()
+        out = torch.mv(w2, activated)
+        return out.to(torch.float16).reshape(1, 1, 768)
+
+    @staticmethod
+    def _unpack_tail(packed: torch.Tensor | np.ndarray) -> dict[str, np.ndarray]:
+        arr = (
+            packed.detach().numpy().reshape(-1)
+            if isinstance(packed, torch.Tensor)
+            else np.asarray(packed).reshape(-1)
+        )
+        return {
+            "streams": arr[0:9216].reshape(1, 1, 9216),
+            "latent": arr[9216:9984].reshape(1, 1, 768),
+            "shared": arr[9984:13056].reshape(1, 1, 3072),
+            "router_scores": arr[13056:13568].reshape(1, 1, 512),
+            "router_indices": arr[13568:13578].astype(np.int32).reshape(1, 1, 10),
+        }
+
+    @staticmethod
+    def _packed_tail(streams, latent, shared, probabilities, selected_experts, overflow) -> np.ndarray:
+        def flat(value, dtype=np.float16):
+            arr = value.detach().numpy() if isinstance(value, torch.Tensor) else np.asarray(value)
+            return arr.reshape(-1).astype(dtype, copy=False)
+
+        packed = np.zeros((14282,), dtype=np.float16)
+        packed[0:9216] = flat(streams)
+        packed[9216:9984] = flat(latent)
+        packed[9984:13056] = flat(shared)
+        flat_probabilities = flat(probabilities)
+        packed[13056 : 13056 + flat_probabilities.size] = flat_probabilities
+        packed[13504:13514] = flat(selected_experts, np.int32).astype(np.float16)
+        packed[13514:14282] = flat(overflow)
+        return packed
+
+    def _resident_for(self, prefix: str) -> int:
+        return self.resident_by_prefix.get(prefix, self.resident)
+
+    def _moe_inputs(
+        self,
+        prefix: str,
+        latent: torch.Tensor | np.ndarray,
+        scores: torch.Tensor | np.ndarray,
+        indices: torch.Tensor | np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        resident = self._resident_for(prefix)
+        selected_np = indices.detach().numpy() if isinstance(indices, torch.Tensor) else np.asarray(indices)
+        selected = selected_np.reshape(-1).astype(np.int64, copy=False)
+        score_np = scores.detach().numpy() if isinstance(scores, torch.Tensor) else np.asarray(scores)
+        score_values = score_np.reshape(-1)
+        values = score_values[selected].astype(np.float32)
+        weights = values / max(float(values.sum()), 1e-12) * self.routed_scale
+        routing = np.zeros((1, 1, resident), dtype=np.float16)
+        mapped = [0] * 10
+        used: set[int] = set()
+        overflow: list[tuple[int, float]] = []
+        for slot in range(10):
+            global_id = int(selected[slot])
+            weight = float(weights[slot])
+            if global_id < resident:
+                routing[0, 0, global_id] = weight
+                mapped[slot] = global_id
+                used.add(global_id)
+            else:
+                overflow.append((global_id, weight))
+        free_iter = (idx for idx in range(resident - 1, -1, -1) if idx not in used)
+        for slot in range(10):
+            if int(selected[slot]) >= resident:
+                mapped[slot] = next(free_iter)
+        mapped_tensor = torch.from_numpy(np.asarray(mapped, dtype=np.int32).reshape(1, 1, 10))
+        overflow_total = torch.zeros((1, 1, 768), dtype=torch.float16)
+        # shortcut: CPU int8 overflow runs synchronously after the resident NPU graph; overlap when API is async.
+        for global_id, weight in overflow:
+            overflow_total = overflow_total + self._overflow_expert(prefix, global_id, latent) * weight
+        return torch.from_numpy(routing), mapped_tensor, overflow_total
+
+    def _moe_latent(
+        self,
+        *,
+        prefix: str,
+        moe_key: str,
+        latent: torch.Tensor,
+        scores: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> torch.Tensor:
+        routing, mapped_tensor, overflow_total = self._moe_inputs(prefix, latent, scores, indices)
+        session = self._llm(moe_key)
+        for name, value in {
+            "latent": latent,
+            "probabilities": routing,
+            "selected_experts": mapped_tensor,
+        }.items():
+            session.set_input(name, value)
+        session.run()
+        session.sync()
+        session._pending_inputs.clear()
+        resident = session.output("latent").to(torch.float16) * 0.5
+        return resident + overflow_total
+
+    def _run_moe(
+        self,
+        *,
+        prefix: str,
+        graph_key: str,
+        moe_key: str,
+        post_key: str,
+        streams: torch.Tensor,
+        latent: torch.Tensor,
+        shared: torch.Tensor,
+        scores: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> torch.Tensor:
+        del graph_key
+        total = self._moe_latent(
+            prefix=prefix, moe_key=moe_key, latent=latent, scores=scores, indices=indices
+        )
+        return self._run(post_key, {"streams": streams, "latent": total, "shared": shared}, ("streams",))["streams"]
+
+    def _run_stateful(
+        self,
+        key: str,
+        inputs: dict[str, torch.Tensor],
+        outputs: tuple[str, ...],
+    ) -> dict[str, torch.Tensor]:
+        result = self._run(key, inputs, outputs)
+        info = self._chunk_info.get(key)
+        if info and info["dsa"] and self.position < self.context_length - 1:
+            session = self._llm(key)
+            for i in info["dsa"]:
+                if f"key_{i}" in result:
+                    session.set_input_slice(f"key_cache_{i}", 1, self.position, result[f"key_{i}"])
+                    session.set_input_slice(f"value_cache_{i}", 1, self.position, result[f"value_{i}"])
+        return result
+
+    # ------------------------------------------------------------------
+    # text
+
+    def _embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+        embeds = F.embedding(token_ids.to(torch.long).reshape(1, -1), self.embedding_weight)
+        return embeds.repeat(1, 1, 3)
+
+    def _mask(self, position: int) -> torch.Tensor:
+        mask = torch.full((1, 1, self.context_length), -65504.0, dtype=torch.float16)
+        if position > 0:
+            mask[:, :, : min(position, self.context_length)] = 0.0
+        return mask
+
+    def _dsa_mask(self, position: int) -> torch.Tensor:
+        mask = torch.full((1, 1, self.context_length), -65504.0, dtype=torch.float16)
+        if position > 0:
+            mask[:, :, :position] = 0.0
+        mask[:, :, -1] = 0.0
+        return mask
+
+    def _step(
+        self, token_id: int, *, greedy: bool = False, need_hidden: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        token = torch.tensor([[int(token_id)]], dtype=torch.long)
+        return self._step_embeds(
+            self.embedding_weight[token].reshape(1, 1, 3072), greedy=greedy, need_hidden=need_hidden
+        )
+
+    def _step_embeds(
+        self, embeds: torch.Tensor, *, greedy: bool = False, need_hidden: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run one target step from an explicit [1,1,3072] token embedding."""
+        return self._step_streams(
+            embeds.to(torch.float16).repeat(1, 1, 3), greedy=greedy, need_hidden=need_hidden
+        )
+
+    def _run_chunk(
+        self, key: str, streams: torch.Tensor, current: torch.Tensor, past_len: torch.Tensor
+    ) -> torch.Tensor:
+        info = self._chunk_info[key]
+        inputs = {"streams": streams, "current": current}
+        if info["dsa"]:
+            inputs["past_len"] = past_len
+        run_key = key
+        if key == "cpre" and self.dsa_position + 1 > self.dsa_dense_limit:
+            sparse_key = self._sparse_graph_key("cpre_sparse", self.dsa_position + 1)
+            if sparse_key in self.llm_graphs:
+                self._activate_sparse_decode(sparse_key, "cpre")
+                run_key = sparse_key
+        return self._run_stateful(run_key, inputs, ("streams",))["streams"]
+
+    def _step_streams(
+        self, streams: torch.Tensor, *, greedy: bool = False, need_hidden: bool = True
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.position >= self.max_context_length:
+            raise ValueError(f"context length {self.max_context_length} exceeded")
+        self._ensure_llm_weights()
+        current = self._current_tensor
+        if self.fused:
+            past_len = self._past_len_tensor
+            past_len[0] = self.dsa_position
+            for key in self._chunk_order:
+                streams = self._run_chunk(key, streams, current, past_len)
+            if self.tail_fused:
+                pre33 = self._run(
+                    "b33_pre",
+                    {"streams": streams, "current": current},
+                    ("latent", "indices", "weights"),
+                )
+                latent = self._cpu_moe_weighted(
+                    BLOCKS[33][4] or "", pre33["latent"], pre33["indices"], pre33["weights"], 1
+                )
+                t01 = self._tail_run(
+                    "t01",
+                    {"streams": ("b33_pre", "streams"), "shared": ("b33_pre", "shared")},
+                    {"latent": latent, "current": current},
+                    ("latent", "indices", "weights"),
+                )
+                latent = self._cpu_moe_weighted(
+                    BLOCKS[34][4] or "", t01["latent"], t01["indices"], t01["weights"], 1
+                )
+                t02_key = "t02"
+                if self.dsa_position + 1 > self.dsa_dense_limit:
+                    sparse_t02 = self._sparse_graph_key("t02_sparse", self.dsa_position + 1)
+                    if sparse_t02 in self.llm_graphs:
+                        t02_key = sparse_t02
+                        self._activate_sparse_decode(t02_key, "t02")
+                t02 = self._tail_run(
+                    t02_key,
+                    {"streams": ("t01", "streams"), "shared": ("t01", "shared")},
+                    {"latent": latent, "current": current},
+                    ("latent", "indices", "weights"),
+                )
+                latent = self._cpu_moe_weighted(
+                    BLOCKS[36][4] or "", t02["latent"], t02["indices"], t02["weights"], 1
+                )
+                t03 = self._tail_run(
+                    "t03",
+                    {"streams": (t02_key, "streams"), "shared": (t02_key, "shared")},
+                    {"latent": latent, "current": current},
+                    ("latent", "indices", "weights"),
+                )
+                latent = self._cpu_moe_weighted(
+                    BLOCKS[37][4] or "", t03["latent"], t03["indices"], t03["weights"], 1
+                )
+                outputs = ("argmax",) if greedy else ("logits",)
+                if need_hidden:
+                    outputs = outputs + ("hidden",)
+                final = self._tail_run(
+                    "t04",
+                    {"streams": ("t03", "streams"), "shared": ("t03", "shared")},
+                    {"latent": latent, "current": current},
+                    outputs,
+                )
+                self.position += 1
+                self.dsa_position += 1
+                first = final["argmax"] if greedy else final["logits"]
+                return first, final.get("hidden")
+            if self.suffix_fused:
+                mask = self._dsa_mask(self.position)
+                block33 = BLOCKS[33]
+                pre33 = self._run(
+                    "b33_pre",
+                    {"streams": streams, "current": current},
+                    ("streams", "latent", "shared", "router_scores", "router_indices"),
+                )
+                total = self._moe_latent(
+                    prefix=block33[4] or "",
+                    moe_key="b33_moe",
+                    latent=pre33["latent"],
+                    scores=pre33["router_scores"],
+                    indices=pre33["router_indices"],
+                )
+                s01 = self._run_stateful(
+                    "s01",
+                    {
+                        "streams": pre33["streams"],
+                        "latent": total,
+                        "shared": pre33["shared"],
+                        "current": current,
+                    },
+                    ("streams", "latent", "shared", "router_scores", "router_indices"),
+                )
+                total = self._moe_latent(
+                    prefix=BLOCKS[34][4] or "",
+                    moe_key="b34_moe",
+                    latent=s01["latent"],
+                    scores=s01["router_scores"],
+                    indices=s01["router_indices"],
+                )
+                s02 = self._run_stateful(
+                    "s02",
+                    {
+                        "streams": s01["streams"],
+                        "latent": total,
+                        "shared": s01["shared"],
+                        "current": current,
+                        "score_mask": mask,
+                    },
+                    (
+                        "streams",
+                        "latent",
+                        "shared",
+                        "router_scores",
+                        "router_indices",
+                        "key_36",
+                        "value_36",
+                    ),
+                )
+                total = self._moe_latent(
+                    prefix=BLOCKS[36][4] or "",
+                    moe_key="b36_moe",
+                    latent=s02["latent"],
+                    scores=s02["router_scores"],
+                    indices=s02["router_indices"],
+                )
+                s03 = self._run_stateful(
+                    "s03",
+                    {
+                        "streams": s02["streams"],
+                        "latent": total,
+                        "shared": s02["shared"],
+                        "current": current,
+                    },
+                    ("streams", "latent", "shared", "router_scores", "router_indices"),
+                )
+                total = self._moe_latent(
+                    prefix=BLOCKS[37][4] or "",
+                    moe_key="b37_moe",
+                    latent=s03["latent"],
+                    scores=s03["router_scores"],
+                    indices=s03["router_indices"],
+                )
+                final = self._run_stateful(
+                    "s04",
+                    {
+                        "streams": s03["streams"],
+                        "latent": total,
+                        "shared": s03["shared"],
+                        "current": current,
+                    },
+                    ("logits", "hidden"),
+                )
+                self.position += 1
+                self.dsa_position += 1
+                return final["logits"], final["hidden"]
+            start = max(i for blocks in self.fused_chunks.values() for i in blocks) + 1
+            mask = self._dsa_mask(self.position)
+            for block in BLOCKS[start:]:
+                block_idx, block_attention, _, ffn_kind, ffn_prefix = block
+                block_key = f"b{block_idx:02d}"
+                if ffn_kind == "moe":
+                    if block_attention == "dsa":
+                        pre = self._run(
+                            f"{block_key}_pre",
+                            {"streams": streams, "score_mask": mask},
+                            ("streams", "latent", "shared", "router_scores", "router_indices", "key", "value"),
+                        )
+                        if self.position < self.context_length - 1:
+                            session = self._llm(f"{block_key}_pre")
+                            session.set_input_slice("key_cache", 1, self.position, pre["key"])
+                            session.set_input_slice("value_cache", 1, self.position, pre["value"])
+                    else:
+                        pre = self._run(
+                            f"{block_key}_pre",
+                            {"streams": streams, "current": current},
+                            ("streams", "latent", "shared", "router_scores", "router_indices"),
+                        )
+                    streams = self._run_moe(
+                        prefix=ffn_prefix or "",
+                        graph_key=block_key,
+                        moe_key=f"{block_key}_moe",
+                        post_key=f"{block_key}_post",
+                        streams=pre["streams"],
+                        latent=pre["latent"],
+                        shared=pre["shared"],
+                        scores=pre["router_scores"],
+                        indices=pre["router_indices"],
+                    )
+                else:
+                    out = self._run(block_key, {"streams": streams, "current": current}, ("streams",))
+                    streams = out["streams"]
+            self.position += 1
+            self.dsa_position += 1
+            logits = self._run("head", {"streams": streams}, ("logits",))["logits"]
+            hidden = self._run("readout", {"streams": streams}, ("hidden",))["hidden"]
+            return logits, hidden
+        for block_idx, block_attention, _, ffn_kind, ffn_prefix in BLOCKS:
+            block_key = f"b{block_idx:02d}"
+            if block_attention == "gdp":
+                if ffn_kind in ("none", "dense"):
+                    out = self._run(block_key, {"streams": streams, "current": current}, ("streams",))
+                    streams = out["streams"]
+                else:
+                    pre = self._run(
+                        f"{block_key}_pre",
+                        {"streams": streams, "current": current},
+                        ("streams", "latent", "shared", "router_scores", "router_indices"),
+                    )
+                    streams = self._run_moe(
+                        prefix=ffn_prefix or "",
+                        graph_key=block_key,
+                        moe_key=f"{block_key}_moe",
+                        post_key=f"{block_key}_post",
+                        streams=pre["streams"],
+                        latent=pre["latent"],
+                        shared=pre["shared"],
+                        scores=pre["router_scores"],
+                        indices=pre["router_indices"],
+                    )
+            else:
+                pre = self._run(
+                    f"{block_key}_pre",
+                    {"streams": streams, "score_mask": self._dsa_mask(self.position)},
+                    (
+                        "streams",
+                        "latent",
+                        "shared",
+                        "router_scores",
+                        "router_indices",
+                        "key",
+                        "value",
+                    ),
+                )
+                if self.position < self.context_length - 1:
+                    session = self._llm(f"{block_key}_pre")
+                    session.set_input_slice("key_cache", 1, self.position, pre["key"])
+                    session.set_input_slice("value_cache", 1, self.position, pre["value"])
+                streams = self._run_moe(
+                    prefix=ffn_prefix or "",
+                    graph_key=block_key,
+                    moe_key=f"{block_key}_moe",
+                    post_key=f"{block_key}_post",
+                    streams=pre["streams"],
+                    latent=pre["latent"],
+                    shared=pre["shared"],
+                    scores=pre["router_scores"],
+                    indices=pre["router_indices"],
+                )
+        self.position += 1
+        self.dsa_position += 1
+        logits = self._run("head", {"streams": streams}, ("logits",))["logits"]
+        hidden = self._run("readout", {"streams": streams}, ("hidden",))["hidden"]
+        return logits, hidden
+
+    @torch.inference_mode()
+    def generate_text(
+        self,
+        prompt: str | None = None,
+        *,
+        input_ids: list[int] | torch.Tensor | None = None,
+        max_new_tokens: int = 32,
+        temperature: float = 0.0,
+        seed: int | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        if prompt is None and input_ids is None:
+            raise ValueError("pass prompt or input_ids")
+        if input_ids is None:
+            if self.tokenizer is None:
+                raise RuntimeError("tokenizer unavailable; pass input_ids")
+            ids = self.tokenizer.encode(prompt, add_special_tokens=True)
+        elif isinstance(input_ids, torch.Tensor):
+            ids = input_ids.reshape(-1).tolist()
+        else:
+            ids = list(input_ids)
+        if not ids or len(ids) >= self.max_context_length:
+            raise ValueError("prompt length must be in [1, max_context_length)")
+
+        self._ensure_llm_weights()
+        self._reset_caches()
+        argmax_mode = temperature <= 0 and self.tail_fused
+        start = time.perf_counter()
+        logits = None
+        token_embeds = [self.embedding_weight[int(token)].reshape(1, 1, 3072) for token in ids]
+        if self.prefill_available and len(token_embeds) >= 4:
+            logits, _ = self._prefill_prompt(
+                token_embeds, need_all_hidden=False, greedy=argmax_mode, token_ids=ids
+            )
+        else:
+            for token in ids:
+                logits, _ = self._step(int(token), greedy=argmax_mode, need_hidden=False)
+        prefill_time = time.perf_counter() - start
+        generated: list[int] = []
+        generator = torch.Generator().manual_seed(int(seed)) if seed is not None else None
+        decode_start = time.perf_counter()
+        for step in range(max_new_tokens):
+            if argmax_mode:
+                token = int(logits.item())
+            else:
+                row = logits.reshape(-1, logits.shape[-1])[-1]
+                if temperature <= 0:
+                    token = int(np.argmax(row.numpy().astype(np.float32)))
+                else:
+                    scores = row.float()
+                    probs = torch.softmax(scores / temperature, dim=-1)
+                    token = int(torch.multinomial(probs, 1, generator=generator).item())
+            if token in self.eos_ids:
+                break
+            generated.append(token)
+            if step + 1 == max_new_tokens:
+                break
+            logits, _ = self._step(token, greedy=argmax_mode, need_hidden=False)
+        decode_seconds = time.perf_counter() - decode_start
+        if self.tokenizer is not None:
+            raw = self.tokenizer.decode(generated, skip_special_tokens=False)
+            if "[/THINK]" in raw:
+                raw = raw.split("[/THINK]", 1)[1]
+            text = raw.replace("[THINK]", "").strip()
+        else:
+            text = " ".join(str(token) for token in generated)
+        stats = {
+            "prompt_tokens": len(ids),
+            "generated_tokens": len(generated),
+            "prefill_seconds": prefill_time,
+            "decode_seconds": decode_seconds,
+            "prefill_tps": len(ids) / prefill_time if prefill_time > 0 else 0.0,
+            "decode_tps": len(generated) / decode_seconds if decode_seconds > 0 else 0.0,
+        }
+        return text, stats
+
+    # ------------------------------------------------------------------
+    # vision
+
+    def _preprocess_image(self, image: Image.Image) -> torch.Tensor:
+        """Resize to the fixed 512-patch (16x32) vision graph grid and pack patches."""
+        grid_h, grid_w = 16, 32
+        width = grid_w * 14
+        height = grid_h * 14
+        if image.width > image.height:
+            size = (width, height)
+        else:
+            size = (height, width)
+            grid_h, grid_w = grid_w, grid_h
+        resized = image.convert("RGB").resize(size, Image.Resampling.BICUBIC)
+        pixels = np.asarray(resized, dtype=np.float32) / 255.0
+        mean = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
+        std = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
+        array = torch.from_numpy((pixels - mean) / std).permute(2, 0, 1)
+        patches = array.reshape(3, grid_h, 14, grid_w, 14).permute(1, 3, 0, 2, 4).reshape(grid_h * grid_w, 3 * 14 * 14)
+        return F.pad(patches, (0, 640 - patches.shape[-1])).unsqueeze(0).to(torch.float16)
+
+    def encode_image(self, image: Image.Image) -> torch.Tensor:
+        self._ensure_vision_weights()
+        try:
+            return self._encode_image(image)
+        finally:
+            self._uninstall_vision_weights()
+
+    def _encode_image(self, image: Image.Image) -> torch.Tensor:
+        if self.patches != 512:
+            raise ValueError("runtime image encoder is implemented for 512 patches")
+        patches = self._preprocess_image(image)
+        hidden = self._vision_run("v_patch", {"patches": patches}, ("hidden",))["hidden"]
+        grid_h, grid_w = (16, 32) if image.width >= image.height else (32, 16)
+        # rope uses actual resized grid dimensions
+        if image.width > image.height:
+            grid_h, grid_w = 16, 32
+        else:
+            grid_h, grid_w = 32, 16
+        freqs = 1.0 / (10000.0 ** (torch.arange(0, 128, 2, dtype=torch.float32) / 128))
+        rows = torch.arange(grid_h, dtype=torch.float32).repeat_interleave(grid_w)
+        cols = torch.arange(grid_w, dtype=torch.float32).repeat(grid_h)
+        phase = torch.cat((rows[:, None] * freqs[::2][None, :], cols[:, None] * freqs[1::2][None, :]), dim=-1)
+        cos = torch.cos(phase).to(torch.float16)
+        sin = torch.sin(phase).to(torch.float16)
+        rope_cos = torch.cat((cos, cos), dim=-1).reshape(1, 512, 1, 128)
+        rope_sin = torch.cat((sin, sin), dim=-1).reshape(1, 512, 1, 128)
+        for layer in range(self.vision_layers):
+            hidden = self._vision_run(
+                f"v_b{layer:02d}",
+                {"hidden": hidden, "rope_cos": rope_cos, "rope_sin": rope_sin},
+                ("output",),
+            )["output"]
+        indices = []
+        for row in range(grid_h // 2):
+            for col in range(grid_w // 2):
+                for dr in range(2):
+                    for dc in range(2):
+                        indices.append((row * 2 + dr) * grid_w + col * 2 + dc)
+        merge_indices = torch.tensor(indices, dtype=torch.int32).reshape(-1, 4)
+        post = self._vision_run(
+            "v_post", {"vision_features": hidden, "merge_indices": merge_indices}, ("normed_features", "image_embeds")
+        )
+        return post["image_embeds"]
+
+    def _vision_run(self, key: str, inputs: dict[str, torch.Tensor], outputs: tuple[str, ...]):
+        session = self._vision(key)
+        named = {name: value.detach().cpu().contiguous() for name, value in inputs.items()}
+        result = session.run_named(named, outputs=outputs)
+        return {name: result[name] for name in outputs}
+
+
+    # ------------------------------------------------------------------
+    # Small-bucket target verification for MTP speculative decoding
+
+    _VERIFY_TAIL_SWAPS = {
+        "vt33_pre": (33,),
+        "vt33_post_34_pre": (34,),
+        "vt34_post_35_36_pre": (35,),
+        "vt36_post_37_pre": (37,),
+        "vt37_post_38_39_head": (38, 39),
+    }
+    _VERIFY_PREFILL_SAVED = {
+        33: ("pt33_pre", "conv_33", "state_33"),
+        34: ("pt33_post_34_pre", "conv_34", "state_34"),
+        35: ("pt34_post_35_36_pre", "conv_35", "state_35"),
+        37: ("pt36_post_37_pre", "conv_37", "state_37"),
+        38: ("pt37_post_38_39_head", "conv_38", "state_38"),
+        39: ("pt37_post_38_39_head", "conv_39", "state_39"),
+    }
+
+    def _close_mtp_sessions(self) -> None:
+        for session in list(self._mtp_sessions.values()):
+            session.close()
+        self._mtp_sessions = {}
+        self._mtp_prime_bound = False
+
+    def _close_verify_sessions(self) -> None:
+        for session in list(self._verify_sessions.values()):
+            session.close()
+        self._verify_sessions = {}
+        self._verify_swaps = {}
+
+    def _verify_session(self, key: str):
+        session = self._verify_sessions.get(key)
+        if session is None:
+            session = self._open(
+                key, self.llm_graphs, self._verify_sessions, dummy_all_caches=True
+            )
+            self._bind_shared_caches(key, session)
+        return session
+
+    @staticmethod
+    def _vset(session, name: str, value) -> None:
+        if isinstance(value, torch.Tensor):
+            array = value.detach().cpu().numpy()
+        else:
+            array = np.asarray(value)
+        if not array.flags.c_contiguous:
+            array = np.ascontiguousarray(array)
+        session.model.set_input(session.port_map.resolve_input(name), array)
+
+    @staticmethod
+    def _valias(dst, dst_name: str, src, src_out: str) -> None:
+        dst.model.set_dev_input(
+            dst.port_map.resolve_input(dst_name),
+            src.model.get_dev_output(src.port_map.resolve_output(src_out)),
+        )
+
+    @staticmethod
+    def _vrun(session) -> None:
+        session.run()
+        session.sync()
+
+    @staticmethod
+    def _vout(session, name: str) -> torch.Tensor:
+        return session.output(name).detach().clone()
+
+    def _verify_write_state_inputs(self, overrides: dict[tuple[str, str], np.ndarray] | None = None) -> None:
+        sessions = self._verify_sessions
+        overrides = overrides or {}
+        vpre_key = self._verify_variant_key("vpre")
+        vpre = sessions[vpre_key]
+        for index in range(33):
+            if BLOCKS[index][1] != "gdp":
+                continue
+            for prefix in ("conv", "state"):
+                name = f"{prefix}_{index}"
+                value = overrides.get((vpre_key, name))
+                if value is None:
+                    value = self._prefill_saved.get(("ppre", name))
+                if value is not None:
+                    self._vset(vpre, name, np.ascontiguousarray(value))
+                else:
+                    vpre.zero_input(name)
+        for index, (source_key, conv_name, state_name) in self._VERIFY_PREFILL_SAVED.items():
+            base_key = next(key for key, values in self._VERIFY_TAIL_SWAPS.items() if index in values)
+            session_key = self._verify_variant_key(base_key)
+            session = sessions[session_key]
+            for target, source in ((f"conv_{index}", conv_name), (f"state_{index}", state_name)):
+                value = overrides.get((session_key, target))
+                if value is None:
+                    value = self._prefill_saved.get((source_key, source))
+                if value is not None:
+                    self._vset(session, target, np.ascontiguousarray(value))
+                else:
+                    session.zero_input(target)
+
+    def _verify_variant_key(self, base_key: str) -> str:
+        if getattr(self, "_verify_sparse_active", False) and base_key in (
+            "vpre",
+            "vt34_post_35_36_pre",
+        ):
+            return f"{base_key}_sparse{getattr(self, '_verify_sparse_tag', '')}"
+        return base_key
+
+    def _verify_init_swaps(self) -> None:
+        self._verify_swaps = {}
+
+        def state_output_names(index: int) -> tuple[str, ...]:
+            s = self.verify_length
+            return (
+                *(f"out_conv{k}_{index}" for k in range(s - 1)),
+                f"out_conv_{index}",
+            ), (
+                *(f"out_state{k}_{index}" for k in range(s - 1)),
+                f"out_state_{index}",
+            )
+
+        def add_pairs(indices) -> list[tuple[str, tuple[str, ...]]]:
+            pairs = []
+            for index in indices:
+                conv_names, state_names = state_output_names(index)
+                pairs.append((f"conv_{index}", conv_names))
+                pairs.append((f"state_{index}", state_names))
+            return pairs
+
+        self._verify_swaps[self._verify_variant_key("vpre")] = add_pairs(
+            index for index in range(33) if BLOCKS[index][1] == "gdp"
+        )
+        for key, indices in self._VERIFY_TAIL_SWAPS.items():
+            self._verify_swaps[self._verify_variant_key(key)] = add_pairs(indices)
+
+    def _verify_reset_dsa(self) -> None:
+        if not self._verify_sessions:
+            return
+        vpre = self._verify_sessions["vpre"]
+        for index in range(33):
+            if BLOCKS[index][1] != "dsa":
+                continue
+            vpre.zero_input(f"key_cache_{index}")
+            vpre.zero_input(f"value_cache_{index}")
+        session = self._verify_sessions["vt34_post_35_36_pre"]
+        session.zero_input("key_cache_36")
+        session.zero_input("value_cache_36")
+
+    def _verify_swap_states(self, accepted: int) -> None:
+        if not 1 <= accepted <= self.verify_length:
+            raise ValueError(f"accepted must be in [1, {self.verify_length}], got {accepted}")
+        for key, pairs in self._verify_swaps.items():
+            session = self._verify_sessions[key]
+            model = session.model
+            # Every swapped session runs in _verify_execute before this swap, so
+            # each selected output buffer holds a freshly computed prefix state.
+            for input_name, output_names in pairs:
+                phys_in = session.port_map.resolve_input(input_name)
+                phys_out = session.port_map.resolve_output(output_names[accepted - 1])
+                old = model.get_dev_input(phys_in)
+                new = model.get_dev_output(phys_out)
+                model.set_dev_input(phys_in, new)
+                model.set_dev_output(phys_out, old)
+
+    def _verify_activate_sparse(self, tag: str) -> None:
+        if getattr(self, "_verify_sparse_active", False):
+            if tag != getattr(self, "_verify_sparse_tag", ""):
+                self._verify_switch_sparse(tag)
+            return
+        self._verify_sparse_active = True
+        self._verify_sparse_tag = tag
+        self._verify_switch_sparse(tag, initial=True)
+
+    def _verify_switch_sparse(self, tag: str, *, initial: bool = False) -> None:
+        if initial:
+            old_keys = ("vpre", "vt34_post_35_36_pre")
+        else:
+            old_keys = self._verify_variant_key("vpre"), self._verify_variant_key("vt34_post_35_36_pre")
+            self._verify_sparse_tag = tag
+        self._verify_sparse_tag = tag
+        new_keys = (
+            f"vpre_sparse{tag}",
+            f"vt34_post_35_36_pre_sparse{tag}",
+        )
+        for sparse_key, source_key in zip(new_keys, old_keys, strict=True):
+            sparse = self._verify_session(sparse_key)
+            source = self._verify_sessions[source_key]
+            names = (
+                sparse.logical_input_names
+                if hasattr(sparse, "logical_input_names")
+                else sparse.input_names
+            )
+            for name in names:
+                if name.startswith(("conv_", "state_")) or name in ("conv", "state"):
+                    sparse.set_runtime_input(
+                        name, source.model.get_dev_input(source.port_map.resolve_input(name))
+                    )
+        self._verify_init_swaps()
+
+    def _verify_execute(
+        self, tokens: list[int], valid_len: int, dsa_past: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        s = self.verify_length
+        sessions = self._verify_sessions
+        streams = np.zeros((1, s, 9216), dtype=np.float16)
+        for row, token in enumerate(tokens[:valid_len]):
+            emb = self.embedding_weight[int(token)].detach().numpy().astype(np.float16, copy=False)
+            streams[0, row, :3072] = emb
+            streams[0, row, 3072:6144] = emb
+            streams[0, row, 6144:] = emb
+        linear_mask = np.zeros((1, s), dtype=np.float16)
+        linear_mask[0, :valid_len] = 1.0
+        current_len = np.array([valid_len], dtype=np.int32)
+        past_len = np.array([dsa_past], dtype=np.int32)
+
+        def set_common(session) -> None:
+            self._vset(session, "current_len", current_len)
+            self._vset(session, "linear_mask", linear_mask)
+
+        vpre = sessions[self._verify_variant_key("vpre")]
+        self._vset(vpre, "streams", streams)
+        self._vset(vpre, "past_len", past_len)
+        set_common(vpre)
+        self._vrun(vpre)
+
+        def route_from(pre_session, block_index: int) -> torch.Tensor:
+            latent = self._vout(pre_session, "latent")
+            indices = self._vout(pre_session, "indices")
+            weights = self._vout(pre_session, "weights")
+            prefix = BLOCKS[block_index][4] or ""
+            return self._cpu_moe_weighted(prefix, latent, indices, weights, valid_len)
+
+        vt33_pre = sessions["vt33_pre"]
+        self._valias(vt33_pre, "streams", vpre, "streams")
+        set_common(vt33_pre)
+        self._vrun(vt33_pre)
+        combined = route_from(vt33_pre, 33)
+
+        vt33_post = sessions["vt33_post_34_pre"]
+        self._valias(vt33_post, "streams", vt33_pre, "streams")
+        self._valias(vt33_post, "shared", vt33_pre, "shared")
+        self._vset(vt33_post, "latent", combined)
+        set_common(vt33_post)
+        self._vrun(vt33_post)
+        combined = route_from(vt33_post, 34)
+
+        vt34_post = sessions[self._verify_variant_key("vt34_post_35_36_pre")]
+        self._valias(vt34_post, "streams", vt33_post, "streams")
+        self._valias(vt34_post, "shared", vt33_post, "shared")
+        self._vset(vt34_post, "latent", combined)
+        self._vset(vt34_post, "past_len", past_len)
+        set_common(vt34_post)
+        self._vrun(vt34_post)
+        combined = route_from(vt34_post, 36)
+
+        vt36_post = sessions["vt36_post_37_pre"]
+        self._valias(vt36_post, "streams", vt34_post, "streams")
+        self._valias(vt36_post, "shared", vt34_post, "shared")
+        self._vset(vt36_post, "latent", combined)
+        set_common(vt36_post)
+        self._vrun(vt36_post)
+        combined = route_from(vt36_post, 37)
+
+        head = sessions["vt37_post_38_39_head"]
+        self._valias(head, "streams", vt36_post, "streams")
+        self._valias(head, "shared", vt36_post, "shared")
+        self._vset(head, "latent", combined)
+        set_common(head)
+        self._vrun(head)
+        return self._vout(head, "argmax"), self._vout(head, "hidden")
+
+    def _spec_init(
+        self,
+        ids: list[int],
+        token_embeds: list[torch.Tensor],
+        hidden_all: torch.Tensor,
+        prompt_logits: torch.Tensor,
+        greedy: bool,
+    ) -> None:
+        self._close_verify_sessions()
+        self._close_decode_sessions(preserve_shared_caches=True)
+        self._verify_sparse_active = False
+        self._verify_sparse_tag = ""
+        for key in self._verify_keys:
+            self._verify_session(key)
+        self._verify_init_swaps()
+        self._verify_write_state_inputs()
+        self._spec_last_hidden = hidden_all[:, -1:].to(torch.float16).contiguous()
+        if greedy:
+            self._spec_pending = int(prompt_logits.item())
+        else:
+            self._spec_pending = int(torch.argmax(prompt_logits.reshape(-1)).item())
+        self._spec_dsa_position = int(self.dsa_position)
+        if self._spec_dsa_position + self.verify_length > self.dsa_dense_limit:
+            self._verify_activate_sparse(
+                self._sparse_scan_tag(self._spec_dsa_position + self.verify_length)
+            )
+        # Prime the MTP cache with the recent prompt context. The last prompt
+        # token is left for the first draft step.
+        self._reset_mtp_window()
+        limit = max(0, self.context_length - self.verify_length)
+        prime_count = min(len(ids) - 1, limit)
+        start = len(ids) - 1 - prime_count
+        if self.mtp_prime_available and prime_count > 64:
+            self._mtp_prime_prompt(token_embeds, hidden_all, start, prime_count)
+        else:
+            for offset in range(prime_count):
+                index = start + offset
+                self._mtp_pre_step(
+                    token_embeds[index + 1].reshape(1, 1, 3072).to(torch.float16),
+                    hidden_all[:, index : index + 1].contiguous(),
+                    offset,
+                )
+        self.mtp_position = prime_count
+        zeros = {
+            "residual": torch.zeros((1, 1, 3072), dtype=torch.float16),
+            "latent": torch.zeros((1, 1, 768), dtype=torch.float16),
+            "shared": torch.zeros((1, 1, 3072), dtype=torch.float16),
+        }
+        if "mtp_post_hidden" in self.llm_graphs:
+            self._run_mtp("mtp_post_hidden", zeros, ("draft_hidden",))
+        if "mtp_post_argmax" in self.llm_graphs:
+            self._run_mtp("mtp_post_argmax", zeros, ("draft_hidden", "argmax"))
+
+    def _mtp_prime_session(self):
+        pre = self._mtp("mtp_pre")
+        session = self._mtp("mtp_prime")
+        if not self._mtp_prime_bound:
+            for name in ("key_cache", "value_cache"):
+                session.model.set_dev_input(
+                    session.port_map.resolve_input(name),
+                    pre.model.get_dev_input(pre.port_map.resolve_input(name)),
+                )
+            self._mtp_prime_bound = True
+        return session
+
+    def _mtp_prime_prompt(
+        self,
+        token_embeds: list[torch.Tensor],
+        hidden_all: torch.Tensor,
+        start: int,
+        count: int,
+    ) -> None:
+        session = self._mtp_prime_session()
+        s = self.mtp_prime_length
+        hidden_np = hidden_all.detach().numpy()
+        for offset in range(0, count, s):
+            n = min(s, count - offset)
+            embeds = np.zeros((1, s, 3072), dtype=np.float16)
+            target = np.zeros((1, s, 3072), dtype=np.float16)
+            for row in range(n):
+                index = start + offset + row
+                # MTP transition at position p pairs the embedding of the next
+                # token (p+1) with the target hidden of token p (vLLM MTP layout).
+                embeds[0, row] = token_embeds[index + 1].reshape(3072).detach().numpy()
+                target[0, row] = hidden_np[0, index]
+            model = session.model
+            model.set_input(
+                session.port_map.resolve_input("inputs_embeds"),
+                np.ascontiguousarray(embeds),
+            )
+            model.set_input(
+                session.port_map.resolve_input("target_hidden"),
+                np.ascontiguousarray(target),
+            )
+            model.set_input(
+                session.port_map.resolve_input("past_len"),
+                np.array([offset], dtype=np.int32),
+            )
+            model.set_input(
+                session.port_map.resolve_input("current_len"),
+                np.array([n], dtype=np.int32),
+            )
+            session.run()
+            session.sync()
+
+    def _spec_verify_batch(self, tokens: list[int]) -> tuple[int, int, torch.Tensor]:
+        s = self.verify_length
+        if self._spec_dsa_position + s > self.max_context_length:
+            raise ValueError(f"context length {self.max_context_length} exceeded")
+        end = self._spec_dsa_position + s
+        if end > self.dsa_dense_limit:
+            self._verify_activate_sparse(self._sparse_scan_tag(end))
+        dsa_past = self._spec_dsa_position
+        argmax, hidden = self._verify_execute(tokens, s, dsa_past)
+        accepted = 1
+        argmax_flat = argmax.reshape(-1).to(torch.int32).tolist()
+        for index in range(1, s):
+            if int(tokens[index]) == int(argmax_flat[index - 1]):
+                accepted += 1
+            else:
+                break
+        pending = int(argmax_flat[accepted - 1])
+        hidden_used = hidden[:, :accepted].to(torch.float16).contiguous()
+        self._verify_swap_states(accepted)
+        self._spec_dsa_position = dsa_past + accepted
+        return accepted, pending, hidden_used
+
+    # ------------------------------------------------------------------
+    # MTP draft path (native single-layer SparseMQA + latent MoE)
+
+    def _mtp_pre_step(self, embedding: torch.Tensor, target_hidden: torch.Tensor, past_len: int):
+        session = self._mtp("mtp_pre")
+        model = session.model
+        in_map = session.port_map.input_map
+        model.set_input(in_map["inputs_embeds"], embedding.detach().numpy())
+        model.set_input(in_map["target_hidden"], target_hidden.detach().numpy())
+        model.set_input(in_map["past_len"], np.array([past_len], dtype=np.int32))
+        session.run()
+        session.sync()
+        return session
+
+    def _mtp_prime(self, input_token_id: int, target_hidden: torch.Tensor) -> None:
+        if self.mtp_position >= self.context_length:
+            self._reset_mtp_window()
+        self._mtp_cache_prep(input_token_id, target_hidden, self.mtp_position)
+        self.mtp_position += 1
+
+    def _mtp_cache_prep(
+        self,
+        input_token_id: int,
+        target_hidden: torch.Tensor,
+        position: int,
+        embedding: torch.Tensor | None = None,
+    ) -> None:
+        embeds = (
+            embedding.reshape(1, 1, 3072).to(torch.float16)
+            if embedding is not None
+            else self.embedding_weight[int(input_token_id)].reshape(1, 1, 3072)
+        )
+        self._mtp_pre_step(embeds, target_hidden, position)
+
+    def _mtp_draft_step(
+        self,
+        input_token_id: int,
+        target_hidden: torch.Tensor,
+        position: int,
+        *,
+        include_logits: bool = True,
+        argmax_only: bool = False,
+        with_hidden: bool = False,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        embeds = self.embedding_weight[int(input_token_id)].reshape(1, 1, 3072)
+        session = self._mtp_pre_step(embeds, target_hidden, position)
+        out_map = session.port_map.output_map
+        selected_np = session.model.get_output(out_map["router_indices"]).numpy().reshape(-1)
+        scores_np = session.model.get_output(out_map["router_scores"]).numpy().reshape(-1)
+        selected = selected_np.astype(np.int64).tolist()
+        values = scores_np[selected_np].astype(np.float32)
+        denom = max(float(values.sum()), 1e-12)
+        weights = (values / denom * self.routed_scale).astype(np.float32).tolist()
+        latent_np = session.model.get_output(out_map["latent"]).numpy()
+        residual = torch.from_numpy(session.model.get_output(out_map["residual"]).numpy())
+        shared = torch.from_numpy(session.model.get_output(out_map["shared"]).numpy())
+        if "mtp_moe" in self.llm_graphs:
+            routing = torch.zeros((1, 1, self.resident), dtype=torch.float16)
+            overflow: list[tuple[int, float]] = []
+            for global_id, weight in zip(selected, weights, strict=True):
+                if global_id < self.resident:
+                    routing[0, 0, global_id] = weight
+                else:
+                    overflow.append((global_id, float(weight)))
+            latent = torch.from_numpy(latent_np)
+            resident = self._run_mtp(
+                "mtp_moe",
+                {
+                    "latent": latent,
+                    "probabilities": routing,
+                },
+                ("latent",),
+            )["latent"] * 0.5
+            total = resident
+            for global_id, weight in overflow:
+                total = total + self._overflow_expert("mtp_layers.0", global_id, latent) * weight
+        else:
+            total = self._int8_experts_weighted("mtp_layers.0", latent_np, selected, weights)
+        post_inputs = {"residual": residual, "latent": total, "shared": shared}
+        if argmax_only and "mtp_post_argmax" in self.llm_graphs:
+            outputs = ("draft_hidden", "argmax") if with_hidden else ("argmax",)
+            post = self._run_mtp("mtp_post_argmax", post_inputs, outputs)
+            return post.get("draft_hidden"), post["argmax"].to(torch.int32)
+        if include_logits or "mtp_post_hidden" not in self.llm_graphs:
+            post = self._run_mtp("mtp_post", post_inputs, ("draft_hidden", "logits"))
+            return post["draft_hidden"], post["logits"]
+        hidden = self._run_mtp("mtp_post_hidden", post_inputs, ("draft_hidden",))["draft_hidden"]
+        return hidden, None
+
+    def _mtp_step(self, input_token_id: int, target_hidden: torch.Tensor) -> torch.Tensor:
+        if self.mtp_position >= self.context_length:
+            self._reset_mtp_window()
+        _, logits = self._mtp_draft_step(input_token_id, target_hidden, self.mtp_position)
+        self.mtp_position += 1
+        return logits
+
+    def _embed_inputs(self, ids: list[int], image_embeds: torch.Tensor | None = None) -> list[torch.Tensor]:
+        """Build per-token embedding tensors and splice image embeds at image token ids."""
+        tokens: list[torch.Tensor] = []
+        image_index = 0
+        for token_id in ids:
+            if token_id == self.image_token_id and image_embeds is not None and image_index < image_embeds.shape[1]:
+                tokens.append(image_embeds[:, image_index : image_index + 1].reshape(1, 1, 3072).to(torch.float16))
+                image_index += 1
+            else:
+                tokens.append(self.embedding_weight[int(token_id)].reshape(1, 1, 3072))
+        if image_embeds is not None and image_index != image_embeds.shape[1]:
+            raise ValueError(f"image token count mismatch: {image_index} vs {image_embeds.shape[1]}")
+        return tokens
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        prompt: str | None = None,
+        *,
+        input_ids: list[int] | torch.Tensor | None = None,
+        image: Image.Image | None = None,
+        max_new_tokens: int = 32,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        min_p: float = 0.005,
+        repetition_penalty: float = 1.0,
+        seed: int | None = None,
+        use_mtp: bool = False,
+        reasoning_effort: str = "high",
+        on_token: Any | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Generate from text or text+image, optionally exercising the MTP draft graph."""
+        if prompt is None and input_ids is None:
+            raise ValueError("pass prompt or input_ids")
+        if input_ids is None:
+            if self.tokenizer is None:
+                raise RuntimeError("tokenizer unavailable; pass input_ids")
+            ids = _tokenize_chat(self.tokenizer, prompt, reasoning_effort=reasoning_effort)
+        elif isinstance(input_ids, torch.Tensor):
+            ids = input_ids.reshape(-1).tolist()
+        else:
+            ids = list(input_ids)
+        image_embeds = self.encode_image(image) if image is not None else None
+        if image_embeds is not None and ids.count(self.image_token_id) != image_embeds.shape[1]:
+            image_count = int(image_embeds.shape[1])
+            cols = 16 if image is not None and image.width > image.height else 8
+            rows = image_count // cols
+            image_tokens: list[int] = []
+            for row in range(rows):
+                image_tokens.extend([self.image_token_id] * cols)
+                image_tokens.append(self.image_end_token_id if row + 1 == rows else self.image_break_token_id)
+            cut = ids.index(3) + 1 if 3 in ids else len(ids)
+            ids = ids[:cut] + image_tokens + ids[cut:]
+        if not ids or len(ids) >= self.max_context_length:
+            raise ValueError("prompt length must be in [1, max_context_length)")
+        self._ensure_llm_weights()
+        token_embeds = self._embed_inputs(ids, image_embeds)
+        self._reset_caches()
+        sampling = SamplingParams(
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+            seed=seed,
+            min_p=min_p,
+        )
+        sampling.validate()
+        argmax_mode = sampling.greedy and repetition_penalty == 1.0 and self.tail_fused
+        use_spec = bool(
+            use_mtp
+            and self.verify_available
+            and sampling.greedy
+            and repetition_penalty == 1.0
+            and self.prefill_available
+            and len(token_embeds) >= 4
+            and len(ids) + self.verify_length <= self.dsa_dense_limit
+        )
+        start = time.perf_counter()
+        logits = None
+        hidden = None
+        hidden_all = None
+        if self.prefill_available and len(token_embeds) >= 4:
+            logits, hidden_all = self._prefill_prompt(
+                token_embeds,
+                need_all_hidden=use_mtp,
+                greedy=argmax_mode,
+                token_ids=ids if image_embeds is None else None,
+                handoff=not use_spec,
+            )
+            hidden = hidden_all[:, -1:]
+            if use_mtp and not use_spec:
+                self._reset_mtp_window()
+                self.mtp_position = 0
+                for token_index in range(len(token_embeds) - 1):
+                    self._mtp_prime(ids[token_index + 1], hidden_all[:, token_index : token_index + 1])
+        else:
+            for token_index, embeds in enumerate(token_embeds):
+                logits, hidden = self._step_embeds(
+                    embeds, greedy=argmax_mode, need_hidden=use_mtp or token_index + 1 == len(token_embeds)
+                )
+                if use_mtp and token_index + 1 < len(token_embeds):
+                    self._mtp_prime(ids[token_index + 1], hidden)
+        if use_spec:
+            assert hidden_all is not None and logits is not None
+            self._spec_init(ids, token_embeds, hidden_all, logits, argmax_mode)
+        prefill_seconds = time.perf_counter() - start
+        generated: list[int] = []
+        mtp_proposed = 0
+        mtp_matched = 0
+        mtp_batches = 0
+        mtp_accepted = 0
+        mtp_full_accept = 0
+        rng = make_rng(seed)
+        decode_start = time.perf_counter()
+        last_token = int(ids[-1])
+        try:
+            if use_spec:
+                s = self.verify_length
+                stop = False
+                while len(generated) < max_new_tokens and not stop:
+                    position = self.mtp_position
+                    if position + s > self.context_length:
+                        self._reset_mtp_window()
+                        position = 0
+                    drafts: list[int] = []
+                    draft_token = int(self._spec_pending)
+                    target_hidden = self._spec_last_hidden
+                    for offset in range(s - 1):
+                        need_hidden = offset + 1 < s - 1
+                        next_hidden, draft_logits = self._mtp_draft_step(
+                            draft_token,
+                            target_hidden,
+                            position + offset,
+                            argmax_only=True,
+                            with_hidden=need_hidden,
+                        )
+                        assert draft_logits is not None
+                        if draft_logits.numel() == 1:
+                            draft_token = int(draft_logits.item())
+                        else:
+                            draft_token = int(torch.argmax(draft_logits.reshape(-1)).item())
+                        drafts.append(draft_token)
+                        target_hidden = next_hidden
+                    batch_tokens = [self._spec_pending, *drafts]
+                    accepted, pending_next, hidden_used = self._spec_verify_batch(batch_tokens)
+                    mtp_batches += 1
+                    mtp_accepted += accepted
+                    mtp_full_accept += int(accepted == s)
+                    mtp_proposed += len(drafts)
+                    mtp_matched += max(0, accepted - 1)
+                    for index in range(accepted - 1):
+                        # After accepting draft tokens, append their transitions to
+                        # the MTP KV cache with the preceding target hidden.
+                        self._mtp_cache_prep(
+                            batch_tokens[index + 1],
+                            hidden_used[:, index : index + 1].contiguous(),
+                            position + 1 + index,
+                        )
+                    self.mtp_position = position + accepted
+                    self._spec_last_hidden = hidden_used[:, accepted - 1 : accepted].contiguous()
+                    self._spec_pending = pending_next
+                    for token in batch_tokens[:accepted]:
+                        if token in self.eos_ids:
+                            stop = True
+                            break
+                        generated.append(token)
+                        if on_token is not None:
+                            on_token(token)
+                        if len(generated) >= max_new_tokens:
+                            stop = True
+                            break
+            else:
+                for step in range(max_new_tokens):
+                    if argmax_mode:
+                        next_token = int(logits.item())
+                    else:
+                        row = logits.reshape(-1, logits.shape[-1])[-1].float().numpy().astype(np.float32)
+                        row = penalize_logits(row, ids + generated, repetition_penalty)
+                        probs = filtered_probs(row, sampling)
+                        next_token = int(np.argmax(row)) if sampling.greedy else sample_probs(rng, probs)
+                    if use_mtp and hidden is not None:
+                        draft_logits = self._mtp_step(last_token, hidden)
+                        draft_row = draft_logits.reshape(-1, draft_logits.shape[-1])[-1]
+                        draft_token = int(np.argmax(draft_row.numpy().astype(np.float32)))
+                        mtp_proposed += 1
+                        mtp_matched += int(draft_token == next_token)
+                    if next_token in self.eos_ids:
+                        break
+                    generated.append(next_token)
+                    if on_token is not None:
+                        on_token(next_token)
+                    if step + 1 == max_new_tokens:
+                        break
+                    logits, hidden = self._step(
+                        next_token, greedy=argmax_mode, need_hidden=use_mtp
+                    )
+                    last_token = next_token
+        finally:
+            if use_spec:
+                self._close_mtp_sessions()
+                self._close_verify_sessions()
+        decode_seconds = time.perf_counter() - decode_start
+        reasoning_ids: list[int] = []
+        answer_ids = generated
+        if 34 in generated:
+            start = generated.index(34) + 1
+            if 35 in generated[start:]:
+                end = start + generated[start:].index(35)
+                reasoning_ids = generated[start:end]
+                answer_ids = generated[end + 1 :]
+            else:
+                reasoning_ids = generated[start:]
+                answer_ids = []
+        elif 35 in generated:
+            end = generated.index(35)
+            reasoning_ids = generated[:end]
+            answer_ids = generated[end + 1 :]
+        text = (
+            self.tokenizer.decode(answer_ids, skip_special_tokens=True)
+            if self.tokenizer is not None
+            else " ".join(str(token) for token in answer_ids)
+        )
+        stats: dict[str, Any] = {
+            "reasoning_tokens": len(reasoning_ids),
+            "prompt_tokens": len(ids),
+            "generated_tokens": len(generated),
+            "prefill_seconds": prefill_seconds,
+            "decode_seconds": decode_seconds,
+            "prefill_tps": len(ids) / prefill_seconds if prefill_seconds > 0 else 0.0,
+            "decode_tps": len(generated) / decode_seconds if decode_seconds > 0 else 0.0,
+        }
+        if use_mtp:
+            stats["mtp_proposed"] = mtp_proposed
+            stats["mtp_matched"] = mtp_matched
+            stats["mtp_match_rate"] = mtp_matched / mtp_proposed if mtp_proposed else 0.0
+            stats["mtp_batches"] = mtp_batches
+            if use_spec and mtp_batches:
+                stats["mtp_acceptance_length"] = mtp_accepted / mtp_batches
+                stats["mtp_acceptance_rate"] = mtp_accepted / (mtp_batches * self.verify_length)
+                stats["mtp_full_accept_rate"] = mtp_full_accept / mtp_batches
+            stats["speculative"] = use_spec
+        return text, stats
+
+
+
+    def preprocess_messages(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tool_call_format: str = "xml",
+        reasoning_effort: str = "high",
+    ) -> torch.Tensor:
+        del tool_call_format
+        ids = _tokenize_messages(
+            self.tokenizer, messages, tools=tools, reasoning_effort=reasoning_effort
+        )
+        return torch.tensor([ids], dtype=torch.long)
+
+    @torch.inference_mode()
+    def generate_messages(
+        self,
+        messages: list[dict[str, Any]],
+        max_new_tokens: int = 128,
+        *,
+        sampling: SamplingParams | None = None,
+        on_token: Any | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_call_format: str = "xml",
+        reasoning_effort: str = "high",
+    ) -> tuple[str, dict[str, Any]]:
+        params = (
+            sampling
+            if sampling is not None
+            else SamplingParams(temperature=1.0, top_p=1.0, min_p=0.005)
+        )
+        params.validate()
+        ids = self.preprocess_messages(
+            messages,
+            tools=tools,
+            tool_call_format=tool_call_format,
+            reasoning_effort=reasoning_effort,
+        )[0].tolist()
+        return self.generate(
+            prompt=None,
+            input_ids=ids,
+            max_new_tokens=max_new_tokens,
+            temperature=params.temperature,
+            top_p=params.top_p,
+            top_k=params.top_k,
+            min_p=params.min_p,
+            repetition_penalty=params.repetition_penalty,
+            seed=params.seed,
+            use_mtp=False,
+            reasoning_effort=reasoning_effort,
+            on_token=on_token,
+        )
+
+
+def _tokenize_messages(
+    tokenizer: Any,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str = "high",
+) -> list[int]:
+    if tokenizer is None:
+        raise RuntimeError("no tokenizer")
+    try:
+        kwargs: dict[str, Any] = {
+            "add_generation_prompt": True,
+            "return_tensors": "pt",
+            "return_dict": True,
+            "reasoning_effort": reasoning_effort,
+        }
+        if tools:
+            kwargs["tools"] = tools
+        encoded = tokenizer.apply_chat_template(messages, **kwargs)
+        return [int(x) for x in encoded["input_ids"].reshape(-1).tolist()]
+    except Exception:
+        settings = json.dumps({"reasoning_effort": reasoning_effort})
+        content_parts = [str(message.get("content", "")) for message in messages]
+        if tools:
+            content_parts.insert(0, "Available tools: " + json.dumps(tools, separators=(",", ":")))
+        prompt = "\n".join(content_parts)
+        prompt_text = f"<s>[MODEL_SETTINGS]{settings}[/MODEL_SETTINGS][INST]{prompt}[/INST]"
+        return list(tokenizer.encode(prompt_text, add_special_tokens=True))
+
+
+def _tokenize_chat(tokenizer, prompt: str, *, reasoning_effort: str = "high") -> list[int]:
+    messages = [{"role": "user", "content": prompt}]
+    return _tokenize_messages(tokenizer, messages, reasoning_effort=reasoning_effort)

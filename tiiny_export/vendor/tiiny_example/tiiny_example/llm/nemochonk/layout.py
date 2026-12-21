@@ -1,0 +1,48 @@
+"""Runtime-side block layout constants (self-contained; no exporter import)."""
+
+from __future__ import annotations
+
+
+BLOCKS = (
+    (0, "gdp", "layers.0", "dense", "layers.1"),
+    (1, "gdp", "layers.2", "dense", "layers.3"),
+    (2, "gdp", "layers.4", "none", None),
+    (3, "dsa", "layers.5", "moe", "layers.5"),
+    (4, "gdp", "layers.7", "moe", "layers.7"),
+    (5, "gdp", "layers.9", "moe", "layers.9"),
+    (6, "gdp", "layers.11", "none", None),
+    (7, "dsa", "layers.12", "moe", "layers.12"),
+    (8, "gdp", "layers.14", "moe", "layers.14"),
+    (9, "gdp", "layers.16", "moe", "layers.16"),
+    (10, "gdp", "layers.18", "moe", "layers.18"),
+    (11, "gdp", "layers.20", "none", None),
+    (12, "dsa", "layers.21", "moe", "layers.21"),
+    (13, "gdp", "layers.23", "moe", "layers.23"),
+    (14, "gdp", "layers.25", "moe", "layers.25"),
+    (15, "gdp", "layers.27", "moe", "layers.27"),
+    (16, "gdp", "layers.29", "none", None),
+    (17, "dsa", "layers.30", "moe", "layers.30"),
+    (18, "gdp", "layers.32", "moe", "layers.32"),
+    (19, "gdp", "layers.34", "moe", "layers.34"),
+    (20, "gdp", "layers.36", "moe", "layers.36"),
+    (21, "gdp", "layers.38", "none", None),
+    (22, "dsa", "layers.39", "moe", "layers.39"),
+    (23, "gdp", "layers.41", "moe", "layers.41"),
+    (24, "gdp", "layers.43", "moe", "layers.43"),
+    (25, "gdp", "layers.45", "moe", "layers.45"),
+    (26, "gdp", "layers.47", "none", None),
+    (27, "dsa", "layers.48", "moe", "layers.48"),
+    (28, "gdp", "layers.50", "moe", "layers.50"),
+    (29, "gdp", "layers.52", "moe", "layers.52"),
+    (30, "gdp", "layers.54", "moe", "layers.54"),
+    (31, "gdp", "layers.56", "none", None),
+    (32, "dsa", "layers.57", "moe", "layers.57"),
+    (33, "gdp", "layers.59", "moe", "layers.59"),
+    (34, "gdp", "layers.61", "moe", "layers.61"),
+    (35, "gdp", "layers.63", "none", None),
+    (36, "dsa", "layers.64", "moe", "layers.64"),
+    (37, "gdp", "layers.66", "moe", "layers.66"),
+    (38, "gdp", "layers.68", "dense", "layers.69"),
+    (39, "gdp", "layers.70", "dense", "layers.71"),
+)
+VISION_LAYERS = 30

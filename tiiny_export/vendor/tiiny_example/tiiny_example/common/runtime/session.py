@@ -27,6 +27,7 @@ class HmSession:
         self._last_state: dict[str, Any] = {}
         self._in_flight = False
         self._initial_outputs: dict[str, Any] = {}
+        self._initial_inputs: dict[str, Any] = {}
         self._state_consumers: dict[HmSession, dict[str, str]] = {}
         self._input_names = [self.model.get_input_name(i) for i in range(self.model.get_num_inputs())]
         self._output_names = [self.model.get_output_name(i) for i in range(self.model.get_num_outputs())]
@@ -175,12 +176,15 @@ class HmSession:
             ):
                 raise ValueError(f"Incompatible recurrent state layouts: {name}, {output}")
             self._initial_outputs[output] = self.model.get_dev_output(output)
+            self._initial_inputs[name] = self.model.get_dev_input(name)
         self._state_pairs = dict(pairs)
 
     def reset_state(self) -> None:
         """Zero recurrent state buffers and restore initial output bindings."""
         for output, buffer in self._initial_outputs.items():
             self.model.set_dev_output(output, buffer)
+        for name, buffer in self._initial_inputs.items():
+            self.model.set_dev_input(name, buffer)
         self._last_state.clear()
         for name in self._state_pairs:
             self.model.zero_input(name)
