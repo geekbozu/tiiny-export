@@ -248,17 +248,18 @@ class NemoChonkRouteProbabilities(nn.Module):
 
 
 class NemoChonkGDPAttentionVerify(NemoChonkGDPAttention):
-    """Batched GDP projections with token-unrolled read-only recurrent scans."""
+    """Batch non-recurrent GDP work across verify rows; scan stays per row."""
 
     def __init__(self, layer_idx: int, *, sequence_length: int, bits: int = 4, prefix: str | None = None) -> None:
         super().__init__(layer_idx, bits=bits, prefix=prefix)
         self.sequence_length = sequence_length
-        self.conv1d = NemoChonkDepthwiseConvTail(layer_idx, self.conv_width, sequence_length=1)
+        self.conv1d = NemoChonkDepthwiseConvTail(layer_idx, self.conv_width, sequence_length=sequence_length)
         self.token_slices = tuple(Slice(1, index, index + 1) for index in range(sequence_length))
 
     def forward(
         self, hidden: Tensor, conv: Tensor, state: Tensor, linear_mask: Tensor, valid_len: Tensor
     ) -> tuple[Tensor, ...]:
+        s = self.sequence_length
         h = self.heads
         dk = self.key_dim
         dv = self.value_dim
@@ -267,36 +268,39 @@ class NemoChonkGDPAttentionVerify(NemoChonkGDPAttention):
         mixed = transpose(qkv, (0, 2, 1))
         cache_input = concat((conv, mixed), 2)
         conv_out = DynamicSlice(valid_length=4, axes=2)(cache_input, valid_len)
+        mask = reshape(linear_mask, (1, s, 1))
+        convolved = mul(silu(self.conv1d(cache_input)), reshape(linear_mask, (1, 1, s)))
+        mixed = transpose(convolved, (0, 2, 1))
+        q_all = transpose(
+            mul(self.norm_l2(reshape(self.q_slice(mixed), (1, s, h, dk))), self.query_scale),
+            (0, 2, 1, 3),
+        )
+        k_all = self.norm_l2(reshape(self.k_slice(mixed), (1, s, h, nh, dk)))
+        v_all = reshape(self.v_slice(mixed), (1, s, h, nh, dv))
+        beta_all = mul(
+            sigmoid(reshape(self.w_beta(hidden), (1, s, h, nh))),
+            reshape(linear_mask, (1, s, 1, 1)),
+        )
         neg_exp_a = self.neg_exp_A.value()
         dt_bias = self.dt_bias.value()
+        log_decay_all = mul(
+            mul(-1.0, mul(neg_exp_a, softplus(add(self.w_decay(hidden), dt_bias)))),
+            mask,
+        )
+        log_decay_all = transpose(log_decay_all, (0, 2, 1))
+        gate_all = reshape(self.wo_gate(hidden), (1, s, h, dv))
 
-        outputs = []
+        cores = []
         conv_states = []
         state_states = []
         current_state = state
         for token_index, token_slice in enumerate(self.token_slices):
-            hidden_t = token_slice(hidden)
-            mask_t = token_slice(linear_mask)
-            window = Slice(2, token_index, token_index + 5)(cache_input)
-            mixed_t = transpose(
-                mul(silu(self.conv1d(window)), reshape(mask_t, (1, 1, 1))), (0, 2, 1)
-            )
-            q_t = transpose(
-                mul(self.norm_l2(reshape(self.q_slice(mixed_t), (1, 1, h, dk))), self.query_scale),
-                (0, 2, 1, 3),
-            )
-            k_t = self.norm_l2(reshape(self.k_slice(mixed_t), (1, 1, h, nh, dk)))
-            v_t = reshape(self.v_slice(mixed_t), (1, 1, h, nh, dv))
-            beta_t = mul(
-                sigmoid(reshape(self.w_beta(hidden_t), (1, 1, h, nh))),
-                reshape(mask_t, (1, 1, 1, 1)),
-            )
-            log_decay_t = mul(
-                mul(-1.0, mul(neg_exp_a, softplus(add(self.w_decay(hidden_t), dt_bias)))),
-                reshape(mask_t, (1, 1, 1)),
-            )
-            log_decay_t = reshape(log_decay_t, (1, h, 1))
-            gate_t = reshape(self.wo_gate(hidden_t), (1, 1, h, dv))
+            del token_slice
+            q_t = Slice(2, token_index, token_index + 1)(q_all)
+            k_t = Slice(1, token_index, token_index + 1)(k_all)
+            v_t = Slice(1, token_index, token_index + 1)(v_all)
+            beta_t = Slice(1, token_index, token_index + 1)(beta_all)
+            log_decay_t = Slice(2, token_index, token_index + 1)(log_decay_all)
             for index in range(nh):
                 update_key = reshape(Slice(3, index, index + 1)(k_t), (1, h, 1, dk))
                 update_value = reshape(Slice(3, index, index + 1)(v_t), (1, h, 1, dv))
@@ -305,20 +309,19 @@ class NemoChonkGDPAttentionVerify(NemoChonkGDPAttention):
                 current_state = self.recurrent_scan(
                     q_t, update_key, update_value, step_decay, update_beta, current_state
                 )
-            core = reduce_sum(
-                mul(current_state, reshape(q_t, (1, h, dk, 1))), dim=2, keepdim=True
-            )
-            core = mul(transpose(core, (0, 2, 1, 3)), silu(gate_t))
-            core = self.o_norm(core)
-            outputs.append(self.wo(reshape(core, (1, 1, self.output_width))))
+            core = reduce_sum(mul(current_state, reshape(q_t, (1, h, dk, 1))), dim=2, keepdim=True)
+            cores.append(transpose(core, (0, 2, 1, 3)))
             conv_states.append(Slice(2, token_index + 1, token_index + 5)(cache_input))
             state_states.append(current_state)
-        output = concat(tuple(outputs), dim=1)
+        core_all = concat(tuple(cores), dim=1)
+        core_all = mul(core_all, silu(gate_all))
+        core_all = self.o_norm(core_all)
+        output = self.wo(reshape(core_all, (1, s, self.output_width)))
         return (
             output,
             conv_out,
             current_state,
-            *(item for index in range(self.sequence_length - 1) for item in (conv_states[index], state_states[index])),
+            *(item for index in range(s - 1) for item in (conv_states[index], state_states[index])),
         )
 
 class NemoChonkDenseBlockVerify(NemoChonkDenseBlock):
@@ -886,11 +889,11 @@ def build_tail_verify_graph(
         hidden = graph.call(head, streams)
         lm_head = builder.stage(NemoChonkLMHeadVerify(bits=bits), prefix="head.lm")
         argmax_stage = builder.stage(NemoChonkArgmax(), prefix="argmax")
+        logits = graph.call(lm_head, hidden)
         argmax_rows = []
         for row in range(s):
             row_stage = builder.stage(NemoChonkHiddenRow(row=row), prefix=f"head.row{row}")
-            hidden_row = graph.call(row_stage, hidden)
-            logits_row = graph.call(lm_head, hidden_row)
+            logits_row = graph.call(row_stage, logits)
             argmax_rows.append(graph.call(argmax_stage, logits_row))
         argmax = graph.call(builder.stage(_concat_rows_module(s), prefix="argmax.cat"), *argmax_rows)
         outputs = {

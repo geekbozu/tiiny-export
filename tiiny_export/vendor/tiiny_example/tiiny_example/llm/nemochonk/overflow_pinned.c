@@ -67,6 +67,109 @@ static void dot8x4(const int8_t *a0, const int8_t *a1, const int8_t *a2, const i
     }
     o[0] = r0; o[1] = r1; o[2] = r2; o[3] = r3;
 }
+#define REC_W1_BYTES 3145728
+#define REC_W2_OFF 3145728
+#define REC_S1_OFF 6291456
+#define REC_S2_OFF (6291456 + 16384)
+#define MULTI_CHUNK 4
+
+typedef struct {
+    const uint64_t *recs;
+    const int32_t *row_ids;
+    const int32_t *task_offsets;
+    const float *weights;
+    const float *latent;
+    float *out;
+    int ntasks;
+    atomic_int next;
+    atomic_int done;
+} MultiJob;
+static MultiJob mjob;
+static atomic_int mgen = 0;
+static int8_t m_xi[NW + 1][MULTI_CHUNK * 768];
+static float m_act[NW + 1][MULTI_CHUNK * 4096];
+static int8_t m_ai[NW + 1][MULTI_CHUNK * 4096];
+
+static void run_multi_task(int tid, int task) {
+    const int start = mjob.task_offsets[task];
+    const int end = mjob.task_offsets[task + 1];
+    const int8_t *rec = (const int8_t *)(uintptr_t)mjob.recs[task];
+    const int8_t *w1 = rec;
+    const int8_t *w2 = rec + REC_W2_OFF;
+    const float *s1 = (const float *)(rec + REC_S1_OFF);
+    const float *s2 = (const float *)(rec + REC_S2_OFF);
+    int8_t *xi = m_xi[tid];
+    float *act = m_act[tid];
+    int8_t *ai = m_ai[tid];
+    for (int a = start; a < end; a += MULTI_CHUNK) {
+        int n = end - a;
+        if (n > MULTI_CHUNK) n = MULTI_CHUNK;
+        float xs[MULTI_CHUNK], as[MULTI_CHUNK];
+        for (int m = 0; m < n; ++m) {
+            const float *x = mjob.latent + (int64_t)mjob.row_ids[a + m] * 768;
+            float xmax = 0.0f;
+            for (int i = 0; i < 768; ++i) { float v = fabsf(x[i]); if (v > xmax) xmax = v; }
+            xs[m] = xmax > 1e-12f ? xmax / 127.0f : 1.0f;
+            float inv = 1.0f / xs[m];
+            int8_t *xim = xi + (int64_t)m * 768;
+            for (int i = 0; i < 768; ++i) {
+                float v = rintf(x[i] * inv);
+                if (v > 127.0f) v = 127.0f; if (v < -127.0f) v = -127.0f;
+                xim[i] = (int8_t)v;
+            }
+        }
+        for (int r = 0; r < 4096; r += 4) {
+            const int8_t *w[4] = {
+                w1 + (int64_t)(r + 0) * 768, w1 + (int64_t)(r + 1) * 768,
+                w1 + (int64_t)(r + 2) * 768, w1 + (int64_t)(r + 3) * 768,
+            };
+            for (int m = 0; m < n; ++m) {
+                int32_t d[4];
+                dot8x4(w[0], w[1], w[2], w[3], xi + (int64_t)m * 768, 768, d);
+                float *actm = act + (int64_t)m * 4096;
+                for (int k = 0; k < 4; ++k) {
+                    float v = (float)d[k] * s1[r + k] * xs[m];
+                    float c = 16.0f * tanhf(v / 16.0f);
+                    actm[r + k] = c > 0.0f ? c * c : 0.0f;
+                }
+            }
+        }
+        for (int m = 0; m < n; ++m) {
+            const float *actm = act + (int64_t)m * 4096;
+            float amax = 0.0f;
+            for (int i = 0; i < 4096; ++i) { float v = actm[i]; if (v > amax) amax = v; }
+            as[m] = amax > 1e-12f ? amax / 127.0f : 1.0f;
+            float inv = 1.0f / as[m];
+            int8_t *aim = ai + (int64_t)m * 4096;
+            for (int i = 0; i < 4096; ++i) {
+                float v = rintf(actm[i] * inv);
+                if (v > 127.0f) v = 127.0f; if (v < -127.0f) v = -127.0f;
+                aim[i] = (int8_t)v;
+            }
+        }
+        for (int r = 0; r < 768; r += 4) {
+            const int8_t *w[4] = {
+                w2 + (int64_t)(r + 0) * 4096, w2 + (int64_t)(r + 1) * 4096,
+                w2 + (int64_t)(r + 2) * 4096, w2 + (int64_t)(r + 3) * 4096,
+            };
+            for (int m = 0; m < n; ++m) {
+                int32_t d[4];
+                dot8x4(w[0], w[1], w[2], w[3], ai + (int64_t)m * 4096, 4096, d);
+                float *out = mjob.out + (int64_t)(a + m) * 768;
+                for (int k = 0; k < 4; ++k) out[r + k] = (float)d[k] * s2[r + k] * as[m];
+            }
+        }
+    }
+}
+
+static void multi_worker(int tid) {
+    for (;;) {
+        int task = atomic_fetch_add_explicit(&mjob.next, 1, memory_order_relaxed);
+        if (task >= mjob.ntasks) break;
+        run_multi_task(tid, task);
+    }
+}
+
 static void *worker(void *arg) {
     int tid = (int)(intptr_t)arg;
     static const int big_cores[7] = {0, 5, 6, 7, 8, 9, 10};
@@ -75,12 +178,22 @@ static void *worker(void *arg) {
     CPU_SET(big_cores[tid % 7], &set);
     pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     int seen = 0;
+    int mseen = 0;
     for (;;) {
+        int g = 0, mg = 0;
         for (;;) {
-            int g = atomic_load_explicit(&gen, memory_order_acquire);
-            if (g != seen) { seen = g; break; }
+            g = atomic_load_explicit(&gen, memory_order_acquire);
+            mg = atomic_load_explicit(&mgen, memory_order_acquire);
+            if (g != seen || mg != mseen) break;
             __asm__ volatile("yield");
         }
+        if (mg != mseen) {
+            mseen = mg;
+            multi_worker(tid);
+            atomic_fetch_add_explicit(&mjob.done, 1, memory_order_release);
+        }
+        if (g == seen) continue;
+        seen = g;
         int ph = atomic_load_explicit(&phase, memory_order_relaxed);
         if (job.batch) {
             int M = bjob.M;
@@ -353,4 +466,28 @@ void nemochonk_expert_batch_forward(
     atomic_store_explicit(&phase, 2, memory_order_relaxed);
     atomic_fetch_add_explicit(&gen, 1, memory_order_release);
     wait_done(NW);
+}
+
+void nemochonk_experts_multi_forward(
+    int ntasks,
+    const uint64_t *recs,
+    const int32_t *row_ids,
+    const int32_t *task_offsets,
+    const float *weights,
+    const float *latent,
+    float *out) {
+    if (ntasks <= 0) return;
+    pthread_once(&once, init_pool);
+    mjob.recs = recs;
+    mjob.row_ids = row_ids;
+    mjob.task_offsets = task_offsets;
+    mjob.weights = weights;
+    mjob.latent = latent;
+    mjob.out = out;
+    mjob.ntasks = ntasks;
+    atomic_store_explicit(&mjob.next, 0, memory_order_relaxed);
+    atomic_store_explicit(&mjob.done, 0, memory_order_relaxed);
+    atomic_fetch_add_explicit(&mgen, 1, memory_order_release);
+    multi_worker(NW);
+    while (atomic_load_explicit(&mjob.done, memory_order_acquire) < NW) __asm__ volatile("yield");
 }

@@ -8,12 +8,12 @@ from typing import Generic, TypeVar
 import numpy as np
 
 from tiiny_craft import (
+    HMFP,
     CheckpointBinding,
     DynamicSlice,
     FlashAttention,
     Gather,
     GDRRecurrentScan,
-    HMFP,
     KVCache,
     Normalization,
     OneHot,
@@ -1238,9 +1238,9 @@ class NemoChonkDenseDSAAttentionVerifyFull(nn.Module):
         key_all = reshape(self.wk(hidden), (1, 1, s, self.head_dim))
         value_all = reshape(self.wv(hidden), (1, 1, s, self.head_dim))
         ikey_all = reshape(self.indexer_key(hidden), (1, 1, s, self.indexer_key.head_dim))
+        query_all = transpose(reshape(self.wq(hidden), (1, s, self.heads, self.head_dim)), (0, 2, 1, 3))
         rows = []
         for row in range(s):
-            hidden_row = Slice(1, row, row + 1)(hidden)
             limit = add(reshape(past_len, (1,)), constant(np.array([row], dtype=np.int32)))
             # Verify always supplies current_len == sequence length; derive the
             # per-row append count from it so the graph port stays live and
@@ -1250,13 +1250,14 @@ class NemoChonkDenseDSAAttentionVerifyFull(nn.Module):
             value_prefix = Slice(2, 0, row + 1)(value_all)
             keys = self.k_cache(key_prefix, key_cache, valid_length=past_len, current_length=count)
             values = self.v_cache(value_prefix, value_cache, valid_length=past_len, current_length=count)
-            query = transpose(reshape(self.wq(hidden_row), (1, 1, self.heads, self.head_dim)), (0, 2, 1, 3))
+            query = Slice(2, row, row + 1)(query_all)
             attended = self.attention(query, keys, values, past_seq_length=limit, current_input_length=one)
             attended = transpose(attended, (0, 2, 1, 3))
-            rows.append(self.wo(reshape(attended, (1, 1, self.width))))
+            rows.append(reshape(attended, (1, 1, self.width)))
         all_count = constant(np.array([s], dtype=np.int32))
         ikeys = self.i_cache(ikey_all, indexer_key_cache, valid_length=past_len, current_length=all_count)
-        return concat(tuple(rows), 1), Slice(2, 0, 1)(ikeys)
+        output = self.wo(concat(tuple(rows), 1))
+        return output, Slice(2, 0, 1)(ikeys)
 
 
 class NemoChonkDenseDSAAttentionDecodeFull(NemoChonkDenseDSAAttentionFull):

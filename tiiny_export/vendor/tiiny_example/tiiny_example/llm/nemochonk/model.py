@@ -272,8 +272,13 @@ class NemoChonkModel(SessionOwner):
                     raise RuntimeError(
                         f"{path}: overflow int8 asset mismatch for {sample['prefix']} record {sample['record']}"
                     )
-        unified_path = Path(__file__).with_name("liboverflow_unified.so")
-        lib_path = unified_path if unified_path.is_file() else Path(__file__).with_name("liboverflow.so")
+        override = os.environ.get("NEMOCHONK_OVERFLOW_LIB")
+        if override:
+            lib_path = Path(override)
+            unified_path = lib_path if lib_path.is_file() else None
+        else:
+            unified_path = Path(__file__).with_name("liboverflow_unified.so")
+            lib_path = unified_path if unified_path.is_file() else Path(__file__).with_name("liboverflow.so")
         if not lib_path.is_file():
             return None
         library = ctypes.CDLL(str(lib_path))
@@ -296,6 +301,18 @@ class NemoChonkModel(SessionOwner):
             ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
         ]
         bfn.restype = None
+        multi_fn = getattr(library, "nemochonk_experts_multi_forward", None)
+        if multi_fn is not None:
+            multi_fn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            multi_fn.restype = None
         self._cpu_moe_x = np.empty((512, 768), dtype=np.float32)
         self._cpu_moe_out = np.empty((512, 768), dtype=np.float32)
         return {
@@ -308,6 +325,7 @@ class NemoChonkModel(SessionOwner):
             "prefixes": prefixes,
             "fn": fn,
             "batch_fn": bfn,
+            "multi_fn": multi_fn,
             "act": np.empty(4096, dtype=np.float32),
             "xi": np.empty(768, dtype=np.int8),
             "ai": np.empty(4096, dtype=np.int8),
@@ -1355,6 +1373,56 @@ class NemoChonkModel(SessionOwner):
         np.copyto(int8["out_fp16"].reshape(768), acc, casting="unsafe")
         return self._overflow_out
 
+    def _cpu_moe_multi(
+        self,
+        prefix: str,
+        latent_np: np.ndarray,
+        selected: np.ndarray,
+        row_ids: np.ndarray,
+        weight_values: np.ndarray,
+        valid_len: int,
+        int8: dict,
+    ) -> torch.Tensor:
+        order = np.argsort(selected, kind="stable")
+        sorted_ids = selected[order]
+        bounds = np.flatnonzero(np.r_[True, sorted_ids[1:] != sorted_ids[:-1], True])
+        ntasks = len(bounds) - 1
+        acc = np.zeros((valid_len, 768), dtype=np.float32)
+        if ntasks:
+            recs = np.empty(ntasks, dtype=np.uint64)
+            offsets = np.empty(ntasks + 1, dtype=np.int32)
+            row_group = np.empty(selected.size, dtype=np.int32)
+            weight_group = np.empty(selected.size, dtype=np.float32)
+            offsets[0] = 0
+            for task in range(ntasks):
+                start, stop = int(bounds[task]), int(bounds[task + 1])
+                recs[task] = np.uint64(self._int8_record(prefix, int(sorted_ids[start])))
+                positions = order[start:stop]
+                row_group[start:stop] = row_ids[positions]
+                weight_group[start:stop] = weight_values[positions]
+                offsets[task + 1] = stop
+            outbuf = self.__dict__.get("_cpu_moe_multi_out")
+            if outbuf is None or outbuf.shape[0] < selected.size:
+                outbuf = np.empty((max(512, selected.size), 768), dtype=np.float32)
+                self._cpu_moe_multi_out = outbuf
+            latent_f32 = np.ascontiguousarray(latent_np[0, :valid_len], dtype=np.float32)
+            int8["multi_fn"](
+                ntasks,
+                recs.ctypes.data,
+                row_group.ctypes.data,
+                offsets.ctypes.data,
+                weight_group.ctypes.data,
+                latent_f32.ctypes.data,
+                outbuf.ctypes.data,
+            )
+            out_view = outbuf[: selected.size]
+            for slot in range(selected.size):
+                acc[row_group[slot]] += out_view[slot] * weight_group[slot]
+        out = np.zeros((1, latent_np.shape[1], 768), dtype=np.float16)
+        np.clip(acc, -65504.0, 65504.0, out=acc)
+        np.copyto(out[0, :valid_len], acc, casting="unsafe")
+        return torch.from_numpy(out)
+
     def _cpu_moe_weighted(
         self,
         prefix: str,
@@ -1373,6 +1441,16 @@ class NemoChonkModel(SessionOwner):
         selected = idx_np[0, :valid_len].reshape(-1).astype(np.int64, copy=False)
         row_ids = np.repeat(np.arange(valid_len, dtype=np.int64), top_k)
         weight_values = w_np[0, :valid_len].reshape(-1).astype(np.float32, copy=False)
+        if int8.get("multi_fn") is not None and os.environ.get("NEMOCHONK_CPU_FORCE_OLD") != "1":
+            return self._cpu_moe_multi(
+                prefix,
+                latent_np,
+                selected,
+                row_ids,
+                weight_values,
+                valid_len,
+                int8,
+            )
         acc = np.zeros((valid_len, 768), dtype=np.float32)
         if selected.size:
             order = np.argsort(selected, kind="stable")
