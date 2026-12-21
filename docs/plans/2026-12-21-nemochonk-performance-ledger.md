@@ -133,3 +133,30 @@ After chunking, vpre dense chunks = **108.9 ms** (vpre_0 23.9, vpre_1 29.1, vpre
 - Per batch: verify 153.7 ms, propose 30.7 ms, append 3.0 ms; decode **8.10 tok/s** (plain decode ~12.4).
 - S=3 bucket would keep the same observed acceptance (no batch accepted 4) and save roughly one row (~10 ms vpre/CPU), not enough alone to beat plain decode. S=2 would reduce cost further but cap acceptance near 1.38 by this trace.
 - Main remaining DFlash lever is **draft acceptance / proposal cost**, not further vpre scheduling: W4 draft model/selector match rate (test W8 draft or selector improvements), plus reducing propose's 30.7 ms host/NPU cost.
+
+## Draft-depth sweep and code/needle testing (2026-12-21)
+
+### Prefix chunk 0 (blocks 0-7) latency by verify sequence length
+
+| Verify S | Drafts | Chunk latency | vs S=4 |
+|---:|---:|---:|---:|
+| 4 | 3 | 23.90 ms | baseline |
+| 3 | 2 | **19.37 ms** | **-4.53 ms (~19%)** |
+| 2 | 1 | **15.70 ms** | **-8.20 ms (~34%)** |
+
+S=3 full package (`verify_sequence_length=3`, `nemochonk-256k-dflash-draft2`) build is in progress; S=2 only chunk 0 measured so far.
+
+### Code prompt (S=4 package, 128 greedy tokens, `reasoning_effort=low`)
+
+- Prompt: Python `merge_sorted`, 50 prompt tokens. All 128 generated tokens remained in reasoning phase (`text_head ''`), but the acceptance/speed result is useful.
+- DFlash accepted mean **2.246** (hist `{1:18, 2:19, 3:8, 4:12}`, 57 batches) vs plain decode.
+- DFlash **12.32 tok/s** vs plain **11.89 tok/s** on this prompt; per batch verify 151.6 ms, propose 27.4 ms, append 2.8 ms. So higher-acceptance contexts can already make DFlash competitive.
+- **Parity issue found**: plain vs DFlash greedy token sequences first differ at generated token 40 (`96715` vs `74346`), differing in 88/128 tokens total. Target verify hidden drift under batching is now visible as argmax flips on long reasoning; must be fixed before relying on DFlash for quality-critical/code output.
+
+### Needle tests / device memory
+
+- Needle baseline at 994 prompt tokens (fact `4815162342`, `reasoning_effort=low`) plain decode ran at 12.09 tok/s; 32 generated tokens produced text `'4815162'` (truncated before full answer).
+- Opening verify sessions for DFlash after a 512-bucket prefill failed with `DeviceMemoryError: MemoryFragmented` (`pool_free` 59 MB, max contiguous 131 KB). Root cause: 47.4 GB weights + 2.35 GB DSA caches leave ~0.8 GB pool; persistent `ppre_512` + tail512 prefill sessions consume the remainder, and fragmented leftovers cannot allocate verify session buffers.
+- Mitigation under test: close persistent prefill sessions before `_spec_init` opens verify sessions (`_close_prefill_sessions()`), freeing 512-bucket prefill workspaces. Fresh-process needle rerun started with this change.
+- With `_close_prefill_sessions()` before `_spec_init`, needle_1k **DFlash then worked** in the same process: plain 12.09 tok/s vs DFlash **7.81 tok/s**, acceptance 1.455 (hist `{1:16, 2:3, 3:2, 4:1}`), verify 152.9 ms, propose 30.0 ms, append 2.8 ms; output tokens identical to plain (`same_tokens True`). The 32-token cap truncated the answer to `'4815162'` (prefix of `4815162342`); need a larger cap or earlier stop for the full check.
+- Needle_1900 then failed opening the 512-token prefill graph a second time (`MemoryFragmented`, free 1.09 GB, max contiguous 188 MB). Closing sessions frees memory but allocator does not coalesce the 308 MB scratch allocation back into a contiguous span across requests. Fresh-process needle_1900 rerun started separately.

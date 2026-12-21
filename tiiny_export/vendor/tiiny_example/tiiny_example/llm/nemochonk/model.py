@@ -766,6 +766,14 @@ class NemoChonkModel(SessionOwner):
             self._cache_owners = set()
             self._sparse_decode_ready = set()
 
+    def _close_prefill_sessions(self) -> None:
+        for session in list(self._prefill_sessions.values()):
+            session.close()
+        self._prefill_sessions = {}
+        self._prefill_run_cache = {}
+        self._prefill_aliases = set()
+        self._prefill_started_keys.clear()
+
     def _prefill_open_session(self, key: str):
         is_new = key not in self._prefill_sessions
         session = self._open(
@@ -2565,6 +2573,7 @@ class NemoChonkModel(SessionOwner):
     ) -> None:
         self._close_verify_sessions()
         self._close_decode_sessions(preserve_shared_caches=True)
+        self._close_prefill_sessions()
         self._verify_sparse_active = False
         self._verify_sparse_tag = ""
         for key in self._verify_keys:
