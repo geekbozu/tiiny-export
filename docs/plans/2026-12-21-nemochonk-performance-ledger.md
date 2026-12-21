@@ -203,3 +203,18 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - DFlash S=3: decode 4.13 s, **7.99 tok/s**, acceptance **1.36** over 25 batches (`{1:19, 2:3, 3:3}`); verify 131.5 ms, propose 29.8 ms, append 2.7 ms
   - Acceptance split: pre-answer **1.474**, post-answer **1.0**
   - Confirms DFlash is a net loss on low-acceptance prose/needle behavior with S=3; S=2 may do better there.
+- **Full-protocol matrix (1K token input, max_new_tokens=2048, greedy)**:
+
+  | Scenario | Mode | Decode tok/s | Acceptance | Verify ms | Propose ms | Append ms |
+  |---|---|---:|---:|---:|---:|---:|
+  | Code (981 in) | Plain | 11.65 | — | — | — | — |
+  | Code | DFlash S=3 | **12.96** | **2.122** | 136.4 | 23.1 | 3.1 |
+  | Code | DFlash S=2 | 12.55 | 1.694 | 109.1 | 21.8 | 3.0 |
+  | Needle (994 in) | Plain | **11.73** | — | — | — | — |
+  | Needle | DFlash S=3 | 7.99 | **1.36** | 131.5 | 29.8 | 2.7 |
+  | Needle | DFlash S=2 | 8.72 | 1.259 | 108.4 | 27.9 | 2.9 |
+
+- S=2 acceptance split code: pre 1.553, answer/code 1.898. Needle: pre 1.286, post 1.167.
+- All S=2/S=3 needle outputs are byte-identical to plain (`...4815162342`); code answer phase produces the same `merge_sorted` output length/tail (deeper exact token parity check still owed because reasoning length differs).
+- Draft-depth decision: **S=3 is the fixed-code optimum** (slightly faster than S=2 and higher acceptance), **S=2 is better on prose/needle but both DFlash depths lose to plain there**; do not ship S=2/S=4 full packages. Adaptive runtime gating (plain on low-acceptance prose, DFlash on code) remains the way to get both wins and is intentionally deferred.
+- Deployed S=3 in place at `/data/tiiny-ops/nemochonk/nemochonk-256k-dflash`; removed S=2/S=4 packages locally and on device. Device `/data` now 193 GB free.
