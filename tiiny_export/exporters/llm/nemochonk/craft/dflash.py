@@ -24,6 +24,7 @@ from tiiny_craft import (
     FlashAttention,
     QuantizationPolicy,
     Tensor,
+    TopK,
     WeightQuantization,
     add,
     component,
@@ -574,6 +575,13 @@ class DFlashHead(nn.Module):
             bias=False,
             precision=QuantizationPolicy(weights=WeightQuantization(head_bits)),
         )
+        self.topk = TopK(
+            config.selector_top_k,
+            dim=-1,
+            largest=True,
+            sorted=True,
+            algorithm="xh2_vp",
+        )
         self.set_checkpoint_bindings(
             {
                 "norm.weight": CheckpointBinding("dflash.norm.weight", absolute=True),
@@ -585,10 +593,11 @@ class DFlashHead(nn.Module):
         )
 
     @component(checkpoint="")
-    def forward(self, mlp_done: Tensor, residual: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, mlp_done: Tensor, residual: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         hidden = self.norm(add(mlp_done, residual))
         hidden = slice_tensor(hidden, 1, 1, self.config.block_size)
-        return self.lm_head(hidden), self.selector(hidden)
+        values, indices = self.topk(self.lm_head(hidden))
+        return values, indices, self.selector(hidden)
 
 
 class DFlashBlockModel(nn.Module):
@@ -648,8 +657,8 @@ class DFlashBlockModel(nn.Module):
             residual = self.attend[index](x_conv, coefficients, residual, caches[index], shared)
             x2, coeffs2 = self.post_attn[index](residual)
             mlp_done = self.mlp_phase[index](x2, coeffs2)
-        logits, proj = self.draft_head(mlp_done, residual)
-        return {"logits": logits, "proj": proj}
+        values, indices, proj = self.draft_head(mlp_done, residual)
+        return {"topk_values": values, "topk_ids": indices, "proj": proj}
 
 
 @dataclass(frozen=True)

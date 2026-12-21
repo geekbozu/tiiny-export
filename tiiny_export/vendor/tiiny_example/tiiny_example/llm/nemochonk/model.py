@@ -2392,18 +2392,33 @@ class NemoChonkModel(SessionOwner):
         self._dflash_set(session, "current", np.array([block], dtype=np.int32))
         self._dflash_set(session, "mask", self._dflash_mask(ctx_len))
         self._dflash_run(session)
-        logits = session.model.get_output(session.port_map.resolve_output("logits")).numpy()
+        logical = session.logical_output_names
         proj = session.model.get_output(session.port_map.resolve_output("proj")).numpy()
-        logits = logits.reshape(-1, 262144)[:count]
         proj = proj.reshape(-1, 256)[:count]
-        top = torch.topk(
-            torch.from_numpy(logits.astype(np.float32)),
-            int(self.dflash_config["selector_top_k"]),
-            dim=-1,
-            sorted=False,
-        )
-        vals = top.values.numpy()
-        ids = top.indices.numpy().astype(np.int64)
+        if "topk_values" in logical:
+            top_k = int(self.dflash_config["selector_top_k"])
+            vals = (
+                session.model.get_output(session.port_map.resolve_output("topk_values"))
+                .numpy()
+                .reshape(-1, top_k)[:count]
+                .astype(np.float32)
+            )
+            ids = (
+                session.model.get_output(session.port_map.resolve_output("topk_ids"))
+                .numpy()
+                .reshape(-1, top_k)[:count]
+            )
+        else:
+            logits = session.model.get_output(session.port_map.resolve_output("logits")).numpy()
+            logits = logits.reshape(-1, 262144)[:count]
+            top = torch.topk(
+                torch.from_numpy(logits.astype(np.float32)),
+                int(self.dflash_config["selector_top_k"]),
+                dim=-1,
+                sorted=False,
+            )
+            vals = top.values.numpy().astype(np.float32)
+            ids = top.indices.numpy().astype(np.int64)
         prev = int(anchor)
         proposed: list[int] = []
         pred = self._dflash_predecessor
