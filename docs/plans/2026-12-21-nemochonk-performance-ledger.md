@@ -198,3 +198,8 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Per batch: verify 136.4 ms, propose 23.1 ms, append 3.1 ms
   - Matches the published DFlash2 Python expectation 2.133; draft quantization/selector validated. Both produced the `merge_sorted` code block (410 answer chars).
 - S=3 needle full-output test is running; S=2 (`draft1`) full package build also running.
+- **Needle scenario S=3, 994 prompt tokens, full think+answer to EOS**: both modes emitted byte-identical `[THINK]...[/THINK]4815162342` (33 generated tokens, 27 reasoning).
+  - Plain: decode 2.81 s, **11.73 tok/s**
+  - DFlash S=3: decode 4.13 s, **7.99 tok/s**, acceptance **1.36** over 25 batches (`{1:19, 2:3, 3:3}`); verify 131.5 ms, propose 29.8 ms, append 2.7 ms
+  - Acceptance split: pre-answer **1.474**, post-answer **1.0**
+  - Confirms DFlash is a net loss on low-acceptance prose/needle behavior with S=3; S=2 may do better there.
