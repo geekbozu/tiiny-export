@@ -110,7 +110,7 @@ Measured single `vpre_0` graph export (7.8 GB output):
 ## Resolution checkpoint (2026-12-21)
 
 - Dense prefix verify split into 5 chunks (`vpre_0`..`vpre_4`, block bounds 0-7, 8-15, 16-23, 24-31, 32).
-- Device chunk timings on the built `nemochonk-256k-dflash-vprec` package (S=4): `vpre_0` 24.1, `vpre_1` 29.2, `vpre_2` 24.7, `vpre_3` 27.1, `vpre_4` 3.5 ms -> **108.6 ms total prefix** (was ~150 ms); full verify path **156.7 ms** (was ~198 ms). Output tokens unchanged for plain/dflash; hidden max/mean diffs match the prior forced-oracle baseline.
-- DFlash on this package: **7.35 tok/s** vs plain **12.05 tok/s** (same 24 greedy tokens); up from 6.17 tok/s before chunking, still acceptance-limited.
+- Device chunk timings on the built `nemochonk-256k-dflash-vprec` package (S=4): `vpre_0` 23.9, `vpre_1` 29.1, `vpre_2` 24.5, `vpre_3` 27.9, `vpre_4` 3.5 ms -> **108.9 ms total prefix** (was ~150 ms); full verify path **156.4-160.7 ms** (was ~198 ms). Corrected oracle check: `argmax_equal True`, batch/seq `[1073,1032,27527,1063]`; hidden max diffs `[0.70703,1.625,1.39062,2.0625]`, mean abs `[0.07627,0.13477,0.10823,0.13133]` (same as prior baseline).
+- DFlash on this package: **7.54 tok/s** vs plain **12.40 tok/s** (same 24 greedy tokens); up from 6.17 tok/s before chunking, still acceptance-limited.
 - Final pack run with transform cache + overflow asset cache: full pack **2m08** (`llm` 2m01 + assets 4.0s + vision 2.8s) vs **8m52–9m16** baseline (~4.2x). `prepared 506 quantized weights` cache check ~7s; `0 checkpoint reads` during llm/vision export.
 - Cache footprint explanation: active qbin cache is unpacked int8 mantissa + fp16 scales (~84.5 GB llm, ~1.7 GB vision); transform content cache is packed physical bytes (~47 GB) plus small key pointers. Stale policy qbin copies were pruned (119.5 GB freed). This is why build cache is larger than deployed 44 GB packed weights.
