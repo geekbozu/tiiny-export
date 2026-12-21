@@ -19,6 +19,7 @@ from tiiny_export.exporters.llm.nemochonk.craft.layout import (
     graph_keys,
     int8_expert_specs,
 )
+from tiiny_export.exporters.llm.nemochonk.craft.int8_asset import int8_record_samples
 from tiiny_export.exporters.llm.nemochonk.specs import NemoChonkConfig
 
 
@@ -66,6 +67,17 @@ class NemoChonkConfigBuilder:
             for component, path in registry.get_weight_manifests(("llm", "vision_encoder")).items()
         }
         int8_specs = int8_expert_specs(self.cfg.expert_resident)
+        int8_asset = {
+            "path": "overflow_int8.bin",
+            "record_bytes": INT8_EXPERT_RECORD_BYTES,
+            "prefixes": [
+                {"prefix": prefix, "first": first, "count": count, "base_record": base}
+                for (prefix, first, count), base in zip(int8_specs, self._int8_bases(int8_specs), strict=True)
+            ],
+        }
+        overflow_path = self.output_dir / int8_asset["path"]
+        if overflow_path.is_file():
+            int8_asset["record_samples"] = int8_record_samples(overflow_path, int8_specs)
         return {
             "model_name": self.model_name,
             "tokenizer_dir": self.model_name,
@@ -100,17 +112,6 @@ class NemoChonkConfigBuilder:
                 "merge_size": 2,
             },
             "mtp": {"depth": 3, "resident_experts": self.cfg.expert_resident},
-            "int8_experts": {
-                "path": "overflow_int8.bin",
-                "record_bytes": INT8_EXPERT_RECORD_BYTES,
-                "prefixes": [
-                    {"prefix": prefix, "first": first, "count": count, "base_record": base}
-                    for (prefix, first, count), base in zip(
-                        int8_specs,
-                        self._int8_bases(int8_specs),
-                        strict=True,
-                    )
-                ],
-            },
+            "int8_experts": int8_asset,
             "expert_resident": self.cfg.expert_resident,
         }

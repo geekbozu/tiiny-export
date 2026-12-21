@@ -245,6 +245,19 @@ class NemoChonkModel(SessionOwner):
                 array = np.fromfile(str(path), dtype=np.uint8, count=tail_records * record_bytes)
         except MemoryError:
             array = None
+        samples = spec.get("record_samples") or ()
+        if samples:
+            if array is None:
+                raise RuntimeError(f"{path}: cannot verify record samples without a loaded overflow asset")
+            for sample in samples:
+                offset = int(sample["record"]) * record_bytes
+                if offset + record_bytes > array.size:
+                    raise RuntimeError(f"{path}: record sample {sample['record']} is out of range")
+                digest = hashlib.sha256(array[offset : offset + record_bytes].tobytes()).hexdigest()
+                if digest != sample["sha256"]:
+                    raise RuntimeError(
+                        f"{path}: overflow int8 asset mismatch for {sample['prefix']} record {sample['record']}"
+                    )
         unified_path = Path(__file__).with_name("liboverflow_unified.so")
         lib_path = unified_path if unified_path.is_file() else Path(__file__).with_name("liboverflow.so")
         if not lib_path.is_file():

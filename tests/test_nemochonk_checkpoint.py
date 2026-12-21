@@ -31,6 +31,27 @@ def _scalar_decode(packed: np.ndarray, scales: np.ndarray) -> np.ndarray:
     return output
 
 
+
+def test_int8_record_samples_hash_prefix_boundaries(tmp_path=None) -> None:
+    if tmp_path is None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            return test_int8_record_samples_hash_prefix_boundaries(Path(directory))
+    from tiiny_export.exporters.llm.nemochonk.craft.int8_asset import int8_record_samples
+
+    record_bytes = 8
+    path = tmp_path / "records.bin"
+    path.write_bytes(bytes(range(record_bytes * 5)))
+    specs = (("layers.59", 0, 2), ("layers.61", 0, 3))
+    samples = int8_record_samples(path, specs, record_bytes=record_bytes)
+    assert [item["record"] for item in samples] == [0, 1, 2, 4]
+    import hashlib
+
+    for item in samples:
+        offset = int(item["record"]) * record_bytes
+        assert item["sha256"] == hashlib.sha256(path.read_bytes()[offset : offset + record_bytes]).hexdigest()
+
 def test_dequantize_mxfp4_matches_scalar_for_every_byte() -> None:
     packed = np.arange(256, dtype=np.uint8).reshape(1, 256)
     scales = np.full((1, 16), 127, dtype=np.uint8)
