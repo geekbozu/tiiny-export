@@ -8,12 +8,36 @@ import re
 
 import numpy as np
 
+from tiiny_craft.weights.quantization import SSFPQuantizer
 from tiiny_export.exporters.common.craft.weights import CraftWeightResolver
 from tiiny_export.exporters.llm.nemochonk.checkpoint import dequantize_mxfp4
 
 
 class NemoChonkWeightResolver(CraftWeightResolver):
     """Resolve consolidated tensors, decoding paired MXFP4 sources on demand."""
+
+    # Per-group MSE-optimal clipping for source MXFP4 -> SSFP4; same runtime cost.
+    _SSFP4_CLIP_RATIO = 0.9
+    _CACHE_POLICY = "nemochonk_ssfp4_clip09_v1"
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self.cache_dir is not None:
+            self._cache_implementation = hashlib.sha256(
+                f"{self._cache_implementation}:{self._CACHE_POLICY}".encode()
+            ).hexdigest()
+
+    def _quantize_payload(self, group):
+        if group.kind == "experts" and group.bits == 4:
+            value = self.read_logical(group.source.name)
+            groups = value.shape[-1] // 64
+            shaped = value.reshape(*value.shape[:-1], groups, 64)
+            limit = (np.abs(shaped).max(axis=-1, keepdims=True).astype(np.float32) * self._SSFP4_CLIP_RATIO)
+            limit = limit.astype(value.dtype)
+            np.clip(shaped, -limit, limit, out=shaped)
+            quantized = SSFPQuantizer(group.bits, group.kind).quantize(shaped.reshape(value.shape))
+            return quantized.mantissa, quantized.scale
+        return super()._quantize_payload(group)
 
     @staticmethod
     def _sample_role(weight) -> str:

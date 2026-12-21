@@ -13,6 +13,7 @@ from tiiny_craft import (
     FlashAttention,
     Gather,
     GDRRecurrentScan,
+    HMFP,
     KVCache,
     Normalization,
     OneHot,
@@ -112,16 +113,16 @@ class NemoChonkSharedExpert(nn.Module):
 def _moe_clamped_relu2_table(clamp_scale: float = 16.0) -> np.ndarray:
     cuts = np.array(
         [
-            -20.359375,
-            -17.0,
-            -4.21484375,
-            -0.25830078125,
-            -0.0081329345703125,
-            -0.0003147125244140625,
-            0.00749969482421875,
-            0.4765625,
-            5.359375,
-            133.375,
+            -65504.0,
+            -1000.0,
+            0.0,
+            0.125,
+            0.5,
+            2.0,
+            8.0,
+            24.0,
+            56.0,
+            128.0,
             65504.0,
         ],
         dtype=np.float32,
@@ -239,7 +240,8 @@ class NemoChonkRouter(nn.Module):
 
     def __init__(self, layer_idx: int, *, top_k: int = 10, prefix: str | None = None) -> None:
         self.top_k = top_k
-        self.gate = nn.Linear(3072, 512, precision=None, bias=False)
+        # Source router is FP32; compiler-default HMFP8 flips top-k boundaries.
+        self.gate = nn.Linear(3072, 512, precision=HMFP(16, 16), bias=False)
         self.router_biases = nn.Parameter((512,))
         self.bias_shape = (1, 1, 512)
         prefix = prefix or f"layers.{layer_idx}"
@@ -855,8 +857,8 @@ class NemoChonkGDPAttention(nn.Module):
         self.wv = nn.SSFPLinear(3072, self.v_width, bits=8, bias=False)
         self.wo_gate = nn.SSFPLinear(3072, self.output_width, bits=8, bias=False)
         self.wo = nn.SSFPLinear(self.output_width, 3072, bits=8, bias=False)
-        self.w_decay = nn.Linear(3072, self.heads, bias=False, precision=None)
-        self.w_beta = nn.Linear(3072, self.heads * self.num_householder, bias=False, precision=None)
+        self.w_decay = nn.Linear(3072, self.heads, bias=False, precision=HMFP(16, 16))
+        self.w_beta = nn.Linear(3072, self.heads * self.num_householder, bias=False, precision=HMFP(16, 16))
         self.conv1d = NemoChonkDepthwiseConvTail(layer_idx, self.conv_width, sequence_length=1)
         self.neg_exp_A = nn.Parameter((self.heads,))
         self.dt_bias = nn.Parameter((self.heads,))
@@ -951,8 +953,8 @@ class NemoChonkIndexer(nn.Module):
         prefix = prefix or f"layers.{layer_idx}.attention.indexer"
         self.q_input_norm = nn.LayerNorm(3072, eps=1e-6)
         self.wq_b = nn.SSFPLinear(3072, self.heads * self.head_dim, bits=8, bias=False)
-        self.wk = nn.Linear(3072, self.head_dim, precision=None, bias=False)
-        self.weights_proj = nn.Linear(3072, self.heads, precision=None, bias=False)
+        self.wk = nn.Linear(3072, self.head_dim, precision=HMFP(16, 16), bias=False)
+        self.weights_proj = nn.Linear(3072, self.heads, precision=HMFP(16, 16), bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.set_checkpoint_bindings(
             {
@@ -1107,7 +1109,7 @@ class NemoChonkIndexerKey(nn.Module):
 
     def __init__(self, *, prefix: str) -> None:
         self.head_dim = 128
-        self.wk = nn.Linear(3072, self.head_dim, precision=None, bias=False)
+        self.wk = nn.Linear(3072, self.head_dim, precision=HMFP(16, 16), bias=False)
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.set_checkpoint_bindings(
             {

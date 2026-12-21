@@ -106,6 +106,40 @@ def test_weight_resolver_decodes_paired_mxfp4_sources() -> None:
     assert resolver.source_fingerprint(f"{key}.weight")
     assert resolver.source_fingerprint(f"{key}.weight_scale")
 
+def test_resolver_ssfp4_expert_clipping_matches_reference() -> None:
+    model_dir = os.environ.get("NEMOCHONK_MODEL_DIR")
+    if model_dir is None:
+        pytest.skip("set NEMOCHONK_MODEL_DIR to run the real-checkpoint fixture")
+    import tiiny_ir as tir
+    from tiiny_craft.weights.quantization import SSFPQuantizer
+    from tiiny_export.exporters.common.craft.graph import GraphBuilder
+    from tiiny_export.exporters.llm.nemochonk.craft.model import NemoChonkNativeMoE
+    from tiiny_export.exporters.llm.nemochonk.craft.weights import NemoChonkWeightResolver
+
+    root = Path(model_dir)
+    moe = NemoChonkNativeMoE(prefix="layers.5", expert_ids=(0, 1), bits=4, top_k=1)
+    inputs = {"hidden": tir.TensorSpec((1, 1, 768)), "probabilities": tir.TensorSpec((1, 1, 2))}
+    builder = GraphBuilder(4)
+    graph = tir.GraphBuilder(inputs)
+    values = dict(zip(inputs, graph.inputs, strict=True))
+    output = graph.call(builder.stage(moe, prefix="moe"), values["hidden"], values["probabilities"])
+    component = builder.finish(
+        "expert_clip_probe", "llm", graph.build({"y": output}), inputs, {"y": tir.TensorSpec((1, 1, 768))}
+    )
+    resolver = NemoChonkWeightResolver(root, component.registry, cache_size=0)
+    group = resolver.quantized["moe.up.mantissa"][0]
+    raw = resolver.read_logical(group.source.name).copy()
+    actual_mantissa, actual_scale = resolver._quantize_payload(group)
+
+    groups = raw.shape[-1] // 64
+    shaped = raw.reshape(*raw.shape[:-1], groups, 64)
+    limit = (np.abs(shaped).max(axis=-1, keepdims=True).astype(np.float32) * 0.9).astype(raw.dtype)
+    np.clip(shaped, -limit, limit, out=shaped)
+    expected = SSFPQuantizer(4, "experts").quantize(shaped.reshape(raw.shape))
+    np.testing.assert_array_equal(actual_mantissa, expected.mantissa)
+    np.testing.assert_array_equal(actual_scale, expected.scale)
+
+
 def test_resolver_ssfp8_scales_match_checkpoint_reference() -> None:
     model_dir = os.environ.get("NEMOCHONK_MODEL_DIR")
     if model_dir is None:
