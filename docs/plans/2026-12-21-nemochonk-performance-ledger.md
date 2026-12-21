@@ -254,3 +254,12 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Temporary 8-batch threshold gave needle 10.4 tok/s; 6 is better.
 - Same-process follow-up request after fallback succeeds (`second_plain_ok`, fallback flag resets); 23 tests pass, ruff clean.
 - Default knobs: `NEMOCHONK_DFLASH_FALLBACK=1`, `NEMOCHONK_DFLASH_FALLBACK_BATCHES=6`, `NEMOCHONK_DFLASH_FALLBACK_THRESHOLD=1.70`.
+
+### Adaptive draft depth on the existing S3 bucket (2026-12-21)
+
+- Runtime supports partial verify batches (`len(tokens) <= verify_length`), optional acceptance-based draft depth (`NEMOCHONK_DFLASH_ADAPT_DEPTH=1`, starts 1 draft, bumps to 2 when last-2 accepted mean >=1.5, drops below 1.2), and `NEMOCHONK_DFLASH_MAX_DRAFTS`.
+- **Parity bug found and fixed in runtime**: verify graphs derive per-row DSA append counts from `current_len == compiled s` (GDP verify also uses `current_len`). Running `current_len=valid_len` on the S3 graph wrote DSA cache rows incorrectly and diverged from plain at token 37. Keeping `current_len=s` while gating unused rows with `linear_mask` restored exact parity.
+- Adaptive depth proof on S3 (1K code, full 335-token output, fresh process): plain 11.45 tok/s; adaptive depth 13.48 tok/s; **335/335 tokens identical**; 154 batches vs 152 static (starts at S2, bumps to S3 after good windows). Static S3 + fallback remains 13.44–13.76 tok/s / 152 batches, so starting at S2 on a fixed S3 graph is a small net loss: the graph still pays full 3-row verify cost and proposal graph is fixed 8 rows.
+- Fallback trigger now uses first-draft match rate (<=0.5 after 6 batches) so S2 early batches do not falsely trigger fallback on code; equivalent trigger on the static S3 traces (code 4/6 vs needle 2/6).
+- S3 cap-hit evidence for deeper drafts: code histogram `{1:44, 2:32, 3:76}` = 50% of batches hit the 3-token cap; worth testing S4/S6 on repetitive code/doc contexts.
+- S4 build was started briefly then stopped per request to prove S3 first; partial output removed, layout reverted to S3.

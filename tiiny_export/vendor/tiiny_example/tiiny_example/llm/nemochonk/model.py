@@ -2343,7 +2343,9 @@ class NemoChonkModel(SessionOwner):
             streams[0, row, 6144:] = emb
         linear_mask = np.zeros((1, s), dtype=np.float16)
         linear_mask[0, :valid_len] = 1.0
-        current_len = np.array([valid_len], dtype=np.int32)
+        # Verify attention derives per-row append counts from current_len == s;
+        # rows past valid_len stay masked and are ignored by the row selector.
+        current_len = np.array([s], dtype=np.int32)
         past_len = np.array([dsa_past], dtype=np.int32)
 
         def set_common(session) -> None:
@@ -2683,16 +2685,19 @@ class NemoChonkModel(SessionOwner):
         self, tokens: list[int]
     ) -> tuple[int, int, torch.Tensor, torch.Tensor | None]:
         s = self.verify_length
+        valid_len = len(tokens)
+        if not 1 <= valid_len <= s:
+            raise ValueError(f"verify batch length {valid_len} outside [1, {s}]")
         if self._spec_dsa_position + s > self.max_context_length:
             raise ValueError(f"context length {self.max_context_length} exceeded")
         end = self._spec_dsa_position + s
         if end > self.dsa_dense_limit:
             self._verify_activate_sparse(self._sparse_scan_tag(end))
         dsa_past = self._spec_dsa_position
-        argmax, hidden, features = self._verify_execute(tokens, s, dsa_past)
+        argmax, hidden, features = self._verify_execute(tokens, valid_len, dsa_past)
         accepted = 1
         argmax_flat = argmax.reshape(-1).to(torch.int32).tolist()
-        for index in range(1, s):
+        for index in range(1, valid_len):
             if int(tokens[index]) == int(argmax_flat[index - 1]):
                 accepted += 1
             else:
@@ -2999,8 +3004,17 @@ class NemoChonkModel(SessionOwner):
                     and os.environ.get("NEMOCHONK_DFLASH_FALLBACK", "1") != "0"
                 )
                 fallback_batches = int(os.environ.get("NEMOCHONK_DFLASH_FALLBACK_BATCHES", "6"))
-                fallback_threshold = float(os.environ.get("NEMOCHONK_DFLASH_FALLBACK_THRESHOLD", "1.7"))
+                fallback_threshold = float(os.environ.get("NEMOCHONK_DFLASH_FALLBACK_THRESHOLD", "0.5"))
                 fallback_checked = False
+                max_drafts = min(
+                    int(os.environ.get("NEMOCHONK_DFLASH_MAX_DRAFTS", str(s - 1))),
+                    s - 1,
+                )
+                adapt_depth = os.environ.get("NEMOCHONK_DFLASH_ADAPT_DEPTH", "0") == "1"
+                depth_window = int(os.environ.get("NEMOCHONK_DFLASH_DEPTH_WINDOW", "2"))
+                depth_low = float(os.environ.get("NEMOCHONK_DFLASH_DEPTH_LOW", "1.2"))
+                depth_high = float(os.environ.get("NEMOCHONK_DFLASH_DEPTH_HIGH", "1.5"))
+                current_drafts = min(1, max_drafts) if adapt_depth else max_drafts
                 while len(generated) < max_new_tokens and not stop:
                     position = self.mtp_position
                     if position + s > self.context_length:
@@ -3008,7 +3022,14 @@ class NemoChonkModel(SessionOwner):
                         position = 0
                     drafts: list[int] = []
                     if dflash_mode:
-                        drafts = self._dflash_propose(int(self._spec_pending), s - 1)
+                        if adapt_depth and len(spec_accept_hist) >= depth_window:
+                            recent_accept = spec_accept_hist[-depth_window:]
+                            mean_accept = sum(recent_accept) / len(recent_accept)
+                            if mean_accept >= depth_high:
+                                current_drafts = min(max_drafts, current_drafts + 1)
+                            elif mean_accept <= depth_low:
+                                current_drafts = max(1, current_drafts - 1)
+                        drafts = self._dflash_propose(int(self._spec_pending), current_drafts)
                         dflash_valid = self._spec_dsa_position
                     else:
                         draft_token = int(self._spec_pending)
@@ -3033,7 +3054,7 @@ class NemoChonkModel(SessionOwner):
                     accepted, pending_next, hidden_used, verify_features = self._spec_verify_batch(batch_tokens)
                     mtp_batches += 1
                     mtp_accepted += accepted
-                    mtp_full_accept += int(accepted == s)
+                    mtp_full_accept += int(accepted == len(batch_tokens))
                     mtp_proposed += len(drafts)
                     mtp_matched += max(0, accepted - 1)
                     spec_accept_hist.append(accepted)
@@ -3073,7 +3094,10 @@ class NemoChonkModel(SessionOwner):
                         and len(generated) < max_new_tokens
                     ):
                         fallback_checked = True
-                        if sum(spec_accept_hist) / len(spec_accept_hist) <= fallback_threshold:
+                        first_match_rate = sum(1 for accepted_row in spec_accept_hist if accepted_row >= 2) / len(
+                            spec_accept_hist
+                        )
+                        if first_match_rate <= fallback_threshold:
                             self._spec_switch_to_plain()
                             next_token = pending_next
                             while len(generated) < max_new_tokens and not stop:
