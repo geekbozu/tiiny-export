@@ -239,3 +239,18 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
 - Per-row small GDP projections cost is in the noise (verify 135.2 code / 132.3 needle vs old 136.4 / 131.5).
 - Deployed fixed S=3 package in place at `/data/tiiny-ops/nemochonk/nemochonk-256k-dflash`; removed old package and old local draft2 output/workdir. Disk: device `/data` 192 GB free; local 358 GB free.
 - Remaining performance result stands: DFlash is a clear code/reasoning win (+17%), still a loss on prose/needle (acceptance 1.36) — adaptive runtime gating (plain decode when acceptance is low) is the next useful step.
+
+### Adaptive DFlash gating (2026-12-21)
+
+- Added one-way DFlash→plain fallback in runtime `generate`: after 6 DFlash batches, if cumulative acceptance <= 1.70, bind current verify state buffers into the preserved plain fused decode sessions and finish the request greedily in plain decode. Otherwise stay DFlash for the rest of the request (prevents late low-acceptance code patches from causing a bad switch).
+- Verify prefix/tail state handoff:
+  - `cpre` state inputs (`conv_i`/`state_i`) bound to current `vpre_*` verify state device buffers; tail `b33_pre`/`t01`..`t04` bound to current `vt*` state buffers.
+  - DSA/KV caches are already shared through `cpre`/`t02` owner buffers; verify writes slots at `dsa_position`, and plain decode overwrites rejected draft slots as it advances.
+  - Fallback sessions remain alive until the next `_reset_caches`, which closes decode sessions before verify sessions so no aliased device buffer is freed under a live input.
+- Tuning trace: code first-6 acceptance mean 1.833 (first-8 1.875; cumulative min 1.657 later), needle first-6 1.667 and first-8 1.5. Chose 6-batch/1.70 rule.
+- Device full 1K results with adaptive gating (fresh processes):
+  - **Code**: plain 11.41–11.52 tok/s, DFlash 13.44–13.76 tok/s (+17–18%), `fallback False`, 335/335 tokens identical (223 reasoning).
+  - **Needle**: plain 11.63–11.75 tok/s, fixed DFlash 8.01 tok/s, adaptive DFlash **10.79 tok/s** (`fallback True` after 6 batches, 33/33 tokens identical, answer `4815162342`). Remaining gap to plain is the 6-batch trial cost (~0.25 s on this short 33-token output).
+  - Temporary 8-batch threshold gave needle 10.4 tok/s; 6 is better.
+- Same-process follow-up request after fallback succeeds (`second_plain_ok`, fallback flag resets); 23 tests pass, ruff clean.
+- Default knobs: `NEMOCHONK_DFLASH_FALLBACK=1`, `NEMOCHONK_DFLASH_FALLBACK_BATCHES=6`, `NEMOCHONK_DFLASH_FALLBACK_THRESHOLD=1.70`.

@@ -141,6 +141,7 @@ class NemoChonkModel(SessionOwner):
         self._dflash_predecessor: np.ndarray | None = None
         self._dflash_successor: np.ndarray | None = None
         self._prefill_taps: torch.Tensor | None = None
+        self._spec_plain_bound = False
 
         tokenizer_dir = root / config["tokenizer_dir"]
         try:
@@ -637,7 +638,13 @@ class NemoChonkModel(SessionOwner):
         return {name: result[name] for name in outputs}
 
     def _reset_caches(self) -> None:
-        self._close_verify_sessions()
+        if self._spec_plain_bound:
+            # Plain decode sessions alias verify state buffers after a DFlash
+            # fallback; close both sets before freeing either allocation.
+            self._close_decode_sessions()
+            self._spec_plain_bound = False
+        else:
+            self._close_verify_sessions()
         self._caches = {f"b{block_idx:02d}": {} for block_idx, _, _, _, _ in BLOCKS}
         for key, session in self._session_cache.items():
             kind = self._graph_kind.get(key)
@@ -2696,6 +2703,58 @@ class NemoChonkModel(SessionOwner):
         self._spec_dsa_position = dsa_past + accepted
         return accepted, pending, hidden_used, features
 
+    def _spec_switch_to_plain(self) -> None:
+        """Bind fused decode state buffers to the current verify states."""
+        cpre = self._llm("cpre")
+        entries = self._verify_prefix_entries()
+        for name in self._logical_inputs(cpre):
+            if not name.startswith(("conv_", "state_")):
+                continue
+            for _, session in entries:
+                if session.has_input(name):
+                    cpre.set_runtime_input(
+                        name,
+                        session.model.get_dev_input(session.port_map.resolve_input(name)),
+                    )
+                    break
+            else:
+                raise RuntimeError(f"verify prefix is missing state {name}")
+        tail_sources = {
+            "b33_pre": (
+                ("conv", "vt33_pre", "conv_33"),
+                ("state", "vt33_pre", "state_33"),
+            ),
+            "t01": (
+                ("conv_34", "vt33_post_34_pre", "conv_34"),
+                ("state_34", "vt33_post_34_pre", "state_34"),
+            ),
+            "t02": (
+                ("conv_35", self._verify_variant_key("vt34_post_35_36_pre"), "conv_35"),
+                ("state_35", self._verify_variant_key("vt34_post_35_36_pre"), "state_35"),
+            ),
+            "t03": (
+                ("conv_37", "vt36_post_37_pre", "conv_37"),
+                ("state_37", "vt36_post_37_pre", "state_37"),
+            ),
+            "t04": (
+                ("conv_38", "vt37_post_38_39_head", "conv_38"),
+                ("state_38", "vt37_post_38_39_head", "state_38"),
+                ("conv_39", "vt37_post_38_39_head", "conv_39"),
+                ("state_39", "vt37_post_38_39_head", "state_39"),
+            ),
+        }
+        for dst_key, mappings in tail_sources.items():
+            dst = self._llm(dst_key)
+            for dst_name, src_key, src_name in mappings:
+                src = self._verify_sessions[src_key]
+                dst.set_runtime_input(
+                    dst_name,
+                    src.model.get_dev_input(src.port_map.resolve_input(src_name)),
+                )
+        self.position = self._spec_dsa_position
+        self.dsa_position = self._spec_dsa_position
+        self._spec_plain_bound = True
+
     # ------------------------------------------------------------------
     # MTP draft path (native single-layer SparseMQA + latent MoE)
 
@@ -2933,6 +2992,15 @@ class NemoChonkModel(SessionOwner):
             if use_spec:
                 s = self.verify_length
                 stop = False
+                spec_accept_hist: list[int] = []
+                spec_plain_fallback = bool(
+                    dflash_mode
+                    and argmax_mode
+                    and os.environ.get("NEMOCHONK_DFLASH_FALLBACK", "1") != "0"
+                )
+                fallback_batches = int(os.environ.get("NEMOCHONK_DFLASH_FALLBACK_BATCHES", "6"))
+                fallback_threshold = float(os.environ.get("NEMOCHONK_DFLASH_FALLBACK_THRESHOLD", "1.7"))
+                fallback_checked = False
                 while len(generated) < max_new_tokens and not stop:
                     position = self.mtp_position
                     if position + s > self.context_length:
@@ -2968,6 +3036,7 @@ class NemoChonkModel(SessionOwner):
                     mtp_full_accept += int(accepted == s)
                     mtp_proposed += len(drafts)
                     mtp_matched += max(0, accepted - 1)
+                    spec_accept_hist.append(accepted)
                     if dflash_mode:
                         assert verify_features is not None
                         self._dflash_append_context(
@@ -2995,6 +3064,28 @@ class NemoChonkModel(SessionOwner):
                             on_token(token)
                         if len(generated) >= max_new_tokens:
                             stop = True
+                            break
+                    if (
+                        spec_plain_fallback
+                        and not fallback_checked
+                        and len(spec_accept_hist) >= fallback_batches
+                        and not stop
+                        and len(generated) < max_new_tokens
+                    ):
+                        fallback_checked = True
+                        if sum(spec_accept_hist) / len(spec_accept_hist) <= fallback_threshold:
+                            self._spec_switch_to_plain()
+                            next_token = pending_next
+                            while len(generated) < max_new_tokens and not stop:
+                                if next_token in self.eos_ids:
+                                    break
+                                generated.append(next_token)
+                                if on_token is not None:
+                                    on_token(next_token)
+                                if len(generated) >= max_new_tokens:
+                                    break
+                                logits_step, _ = self._step(next_token, greedy=True, need_hidden=False)
+                                next_token = int(logits_step.item())
                             break
             else:
                 for step in range(max_new_tokens):
@@ -3025,7 +3116,8 @@ class NemoChonkModel(SessionOwner):
         finally:
             if use_spec:
                 self._close_mtp_sessions()
-                self._close_verify_sessions()
+                if not self._spec_plain_bound:
+                    self._close_verify_sessions()
         decode_seconds = time.perf_counter() - decode_start
         reasoning_ids: list[int] = []
         answer_ids = generated
