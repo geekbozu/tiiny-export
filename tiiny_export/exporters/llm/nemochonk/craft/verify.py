@@ -268,7 +268,6 @@ class NemoChonkGDPAttentionVerify(NemoChonkGDPAttention):
         mixed = transpose(qkv, (0, 2, 1))
         cache_input = concat((conv, mixed), 2)
         conv_out = DynamicSlice(valid_length=4, axes=2)(cache_input, valid_len)
-        mask = reshape(linear_mask, (1, s, 1))
         convolved = mul(silu(self.conv1d(cache_input)), reshape(linear_mask, (1, 1, s)))
         mixed = transpose(convolved, (0, 2, 1))
         q_all = transpose(
@@ -277,17 +276,27 @@ class NemoChonkGDPAttentionVerify(NemoChonkGDPAttention):
         )
         k_all = self.norm_l2(reshape(self.k_slice(mixed), (1, s, h, nh, dk)))
         v_all = reshape(self.v_slice(mixed), (1, s, h, nh, dv))
-        beta_all = mul(
-            sigmoid(reshape(self.w_beta(hidden), (1, s, h, nh))),
-            reshape(linear_mask, (1, s, 1, 1)),
-        )
+        beta_rows = []
+        log_decay_rows = []
         neg_exp_a = self.neg_exp_A.value()
         dt_bias = self.dt_bias.value()
-        log_decay_all = mul(
-            mul(-1.0, mul(neg_exp_a, softplus(add(self.w_decay(hidden), dt_bias)))),
-            mask,
-        )
-        log_decay_all = transpose(log_decay_all, (0, 2, 1))
+        for row, token_slice in enumerate(self.token_slices):
+            hidden_row = token_slice(hidden)
+            mask_row = Slice(1, row, row + 1)(linear_mask)
+            beta_rows.append(
+                mul(
+                    sigmoid(reshape(self.w_beta(hidden_row), (1, 1, h, nh))),
+                    reshape(mask_row, (1, 1, 1, 1)),
+                )
+            )
+            # Match single-token decode geometry: batched small HMFP projections
+            # select a different compiler layout and drift by one FP16 ULP.
+            decay_row = self.w_decay(hidden_row)
+            log_decay_row = mul(
+                mul(-1.0, mul(neg_exp_a, softplus(add(decay_row, dt_bias)))),
+                reshape(mask_row, (1, 1, 1)),
+            )
+            log_decay_rows.append(reshape(log_decay_row, (1, h, 1)))
         gate_all = reshape(self.wo_gate(hidden), (1, s, h, dv))
 
         cores = []
@@ -299,8 +308,8 @@ class NemoChonkGDPAttentionVerify(NemoChonkGDPAttention):
             q_t = Slice(2, token_index, token_index + 1)(q_all)
             k_t = Slice(1, token_index, token_index + 1)(k_all)
             v_t = Slice(1, token_index, token_index + 1)(v_all)
-            beta_t = Slice(1, token_index, token_index + 1)(beta_all)
-            log_decay_t = Slice(2, token_index, token_index + 1)(log_decay_all)
+            beta_t = beta_rows[token_index]
+            log_decay_t = log_decay_rows[token_index]
             for index in range(nh):
                 update_key = reshape(Slice(3, index, index + 1)(k_t), (1, h, 1, dk))
                 update_value = reshape(Slice(3, index, index + 1)(v_t), (1, h, 1, dv))
