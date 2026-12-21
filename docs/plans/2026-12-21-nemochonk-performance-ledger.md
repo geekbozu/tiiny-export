@@ -114,3 +114,22 @@ Measured single `vpre_0` graph export (7.8 GB output):
 - DFlash on this package: **7.54 tok/s** vs plain **12.40 tok/s** (same 24 greedy tokens); up from 6.17 tok/s before chunking, still acceptance-limited.
 - Final pack run with transform cache + overflow asset cache: full pack **2m08** (`llm` 2m01 + assets 4.0s + vision 2.8s) vs **8m52–9m16** baseline (~4.2x). `prepared 506 quantized weights` cache check ~7s; `0 checkpoint reads` during llm/vision export.
 - Cache footprint explanation: active qbin cache is unpacked int8 mantissa + fp16 scales (~84.5 GB llm, ~1.7 GB vision); transform content cache is packed physical bytes (~47 GB) plus small key pointers. Stale policy qbin copies were pruned (119.5 GB freed). This is why build cache is larger than deployed 44 GB packed weights.
+
+## Second vpre pass: block microarchitecture ceiling probes (2026-12-21)
+
+After chunking, vpre dense chunks = **108.9 ms** (vpre_0 23.9, vpre_1 29.1, vpre_2 24.5, vpre_3 27.9, vpre_4 3.5 ms). Next pass isolated per-op alternatives:
+
+- **MoE topk_outside=True** (pass router indices directly to native MoeBlock): 1.817 ms vs baseline 1.769 ms, output maxdiff 0.0 -> no speed win; do not use.
+- **ncore=1 vs ncore=2 MoE**: 3.341 ms vs 1.769 ms (~1.89x) -> MoE already uses both cores near linearly.
+- **Fusing pre/route/moe/post into a single stage/module**: 3.83 ms vs baseline 3.736 ms, output maxdiff 0.0 -> stage barriers are not the bottleneck; don't fuse for speed.
+- **Fused wq/wk/wv QKV linear** in GDP attention (concat weight transform): attention-only block **1.664 ms vs 1.738 ms** (~4.3% faster), output maxdiff 0.0. Only ~0.07 ms × 26 GDP blocks = **~1.9 ms vpre** theoretical; not worth a full recompile/rebuild by itself.
+- **W4 non-expert attention probe** (linear weights halved 63 MB -> 34 MB): **1.756 ms vs W8 1.603 ms**, slightly slower -> W8 PipelinedTe path is not weight-bytes-bound enough for W4 to help; don't trade attention quality for it.
+- **GDR recurrent scan probe**: 1 scan 0.326 ms, 4 scans 0.401 ms, 12 scans 0.523 ms (probe includes kernel launch overhead); incremental scan cost ~0.02 ms/step, so 12 sequential householder scans are only ~0.5 ms of a 1.5-1.7 ms attention block. Scan fusion would yield little.
+- MoE active expert scaling + PipelinedTe packed-W4 fill (~70-75 GB/s effective) and W8 attention/shared weight fill are the dominant walls; remaining time is fixed norm/conv/router/scan overhead.
+
+### DFlash acceptance profile (current chunked package, 32 greedy tokens)
+
+- Batches 21, accepted histogram `{1: 13, 2: 5, 3: 3, 4: 0}`, mean **1.524** tokens/batch. First draft only matched 8/21 (38%).
+- Per batch: verify 153.7 ms, propose 30.7 ms, append 3.0 ms; decode **8.10 tok/s** (plain decode ~12.4).
+- S=3 bucket would keep the same observed acceptance (no batch accepted 4) and save roughly one row (~10 ms vpre/CPU), not enough alone to beat plain decode. S=2 would reduce cost further but cap acceptance near 1.38 by this trace.
+- Main remaining DFlash lever is **draft acceptance / proposal cost**, not further vpre scheduling: W4 draft model/selector match rate (test W8 draft or selector improvements), plus reducing propose's 30.7 ms host/NPU cost.
