@@ -9,8 +9,8 @@ from tiiny_export.exporters.llm.nemochonk.craft.layout import graph_keys
 from tiiny_export.exporters.llm.nemochonk.specs import NemoChonkConfig
 
 
-def build_component_specs(cfg: NemoChonkConfig) -> list[ComponentSpec]:
-    keys = graph_keys()
+def build_component_specs(cfg: NemoChonkConfig, *, dflash: bool = False) -> list[ComponentSpec]:
+    keys = graph_keys(dflash=dflash)
     return [
         ComponentSpec(
             name="llm",
@@ -32,6 +32,7 @@ def build_groups(
     *,
     export_fn: Callable,
     int8: bool = False,
+    dflash_model_dir: str | None = None,
 ) -> list[CraftBuildGroup]:
     return [
         CraftBuildGroup(
@@ -43,6 +44,7 @@ def build_groups(
                 "bits": 8 if int8 else 4,
                 "vision_patches": cfg.vision_patches,
                 "expert_resident": cfg.expert_resident,
+                "dflash_model_dir": dflash_model_dir,
             },
             checkpoint_configs=(),
         )

@@ -74,6 +74,14 @@ class NemoChonkModel(SessionOwner):
         self._embedding_resident = False
         self._overflow_resident = False
         self.llm_graphs = config["llm_graphs"]
+        dflash = config.get("dflash") or {}
+        self.dflash_config = dflash if isinstance(dflash, dict) else {}
+        self.dflash_available = bool(
+            self.dflash_config
+            and "dblock8" in self.llm_graphs
+            and "dctx512" in self.llm_graphs
+            and "dctx64" in self.llm_graphs
+        )
         self.prefill_available = bool(
             self.prefill_length
             and self.prefill_length % 32 == 0
@@ -126,6 +134,12 @@ class NemoChonkModel(SessionOwner):
         self._mtp_prime_bound = False
         self._verify_sessions: dict[str, Any] = {}
         self._verify_swaps: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+        self._dflash_sessions: dict[str, Any] = {}
+        self._dflash_ctx_len = 0
+        self._dflash_mask_embedding: np.ndarray | None = None
+        self._dflash_predecessor: np.ndarray | None = None
+        self._dflash_successor: np.ndarray | None = None
+        self._prefill_taps: torch.Tensor | None = None
 
         tokenizer_dir = root / config["tokenizer_dir"]
         try:
@@ -401,11 +415,19 @@ class NemoChonkModel(SessionOwner):
             dummy_inputs: tuple[str, ...] = ()
             if dummy_all_caches:
                 metadata = json.loads((self.model_dir / info["ports"]).read_text(encoding="utf-8"))
-                dummy_inputs = tuple(
+                names = {
                     name
                     for name in metadata.get("inputs", ())
                     if name.startswith(("key_cache", "value_cache", "indexer_key_cache"))
-                )
+                }
+                try:
+                    from tiiny_example.common.runtime.ports import PortMap
+
+                    port_map = PortMap(metadata)
+                    names.update(phys for _, phys, _ in port_map.cache_ports)
+                except Exception:
+                    pass
+                dummy_inputs = tuple(sorted(names))
             session = self.open_session(
                 self.model_dir / info["hmm"],
                 ports_path=ports_path,
@@ -620,6 +642,10 @@ class NemoChonkModel(SessionOwner):
                     ("key_cache_", "value_cache_", "indexer_key_cache_")
                 ):
                     session.zero_input(name)
+        if "dctx512" in self._dflash_sessions:
+            self._dflash_sessions["dctx512"].reset_caches()
+        self._dflash_ctx_len = 0
+        self._prefill_taps = None
         self._mtp_caches = {}
         self.position = 0
         self.dsa_position = 0
@@ -926,8 +952,11 @@ class NemoChonkModel(SessionOwner):
         greedy: bool = False,
         token_ids: list[int] | None = None,
         handoff: bool = True,
+        capture_dflash: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         s = self.prefill_length
+        self._prefill_taps = None
+        dflash_parts: list[torch.Tensor] = []
         total = len(token_embeds)
         self._ensure_llm_weights()
         # Keep the shared-cache owner sessions open across requests; _reset_caches
@@ -996,7 +1025,8 @@ class NemoChonkModel(SessionOwner):
                 if large_bucket
                 else ("ppre" if dense_chunk else f"ppre_sparse{sparse_tag}")
             )
-            streams = self._run_prefill(
+            ppre_outputs = ("streams", "tap_0", "tap_1", "tap_2", "tap_3") if capture_dflash else ("streams",)
+            ppre_result = self._run_prefill(
                 ppre_key,
                 {
                     "streams": streams,
@@ -1004,8 +1034,14 @@ class NemoChonkModel(SessionOwner):
                     "linear_mask": linear_mask,
                     "past_len": past_len,
                 },
-                ("streams",),
-            )["streams"]
+                ppre_outputs,
+            )
+            streams = ppre_result["streams"]
+            chunk_taps = (
+                [ppre_result[f"tap_{i}"][:, :chunk_len].to(torch.float16) for i in range(4)]
+                if capture_dflash
+                else []
+            )
 
             def handoff_outputs(handle):
                 streams_h = handle[1].output("streams")
@@ -1092,7 +1128,10 @@ class NemoChonkModel(SessionOwner):
                 final = self._prefill_finish(h_head, final_requested)
             finally:
                 self._prefill_close(h_head)
-            hidden_parts.append(final["hidden"][:, :chunk_len])
+            hidden_chunk = final["hidden"][:, :chunk_len]
+            hidden_parts.append(hidden_chunk)
+            if capture_dflash:
+                dflash_parts.append(self._combine_taps(chunk_taps, hidden_chunk))
             if "argmax" in final:
                 logits = final["argmax"]
             elif last_chunk:
@@ -1108,6 +1147,8 @@ class NemoChonkModel(SessionOwner):
         if handoff:
             self._handoff_prefill()
         hidden = torch.cat(hidden_parts, dim=1) if need_all_hidden else hidden_parts[-1][:, -1:]
+        if capture_dflash:
+            self._prefill_taps = torch.cat(dflash_parts, dim=1)
         assert logits is not None
         return logits, hidden
 
@@ -2200,6 +2241,8 @@ class NemoChonkModel(SessionOwner):
         self._vset(vpre, "past_len", past_len)
         set_common(vpre)
         self._vrun(vpre)
+        capture_taps = bool(self.dflash_available and vpre.has_output("tap_0"))
+        tap_tensors = [self._vout(vpre, f"tap_{i}").to(torch.float16) for i in range(4)] if capture_taps else []
 
         def route_from(pre_session, block_index: int) -> torch.Tensor:
             latent = self._vout(pre_session, "latent")
@@ -2245,7 +2288,141 @@ class NemoChonkModel(SessionOwner):
         self._vset(head, "latent", combined)
         set_common(head)
         self._vrun(head)
-        return self._vout(head, "argmax"), self._vout(head, "hidden")
+        argmax = self._vout(head, "argmax")
+        hidden = self._vout(head, "hidden")
+        features = self._combine_taps(tap_tensors, hidden) if capture_taps else None
+        return argmax, hidden, features
+
+    # ------------------------------------------------------------------
+    # DFlash2 draft path
+
+    def _dflash_ensure_sessions(self) -> None:
+        if self._dflash_sessions:
+            return
+        if not self.dflash_available:
+            raise RuntimeError("DFlash draft graphs are not present in this package")
+        dflash = self.dflash_config
+        owner = self._open("dctx512", self.llm_graphs, self._dflash_sessions, dummy_all_caches=False)
+        ctx64 = self._open("dctx64", self.llm_graphs, self._dflash_sessions, dummy_all_caches=True)
+        block = self._open("dblock8", self.llm_graphs, self._dflash_sessions, dummy_all_caches=True)
+        owner.bind_shared_caches(ctx64)
+        owner.bind_shared_caches(block)
+        if self._dflash_mask_embedding is None:
+            mask_file = self.model_dir / dflash["mask_embedding_path"]
+            with safe_open(str(mask_file), framework="pt", device="cpu") as handle:
+                key = next(iter(handle.keys()))
+                self._dflash_mask_embedding = handle.get_tensor(key).to(torch.float16).numpy().reshape(3072)
+        if self._dflash_predecessor is None:
+            codebooks = load_file(str(self.model_dir / dflash["codebooks_path"]))
+            self._dflash_predecessor = codebooks["predecessor"].to(torch.float16).numpy()
+            self._dflash_successor = codebooks["successor"].to(torch.float16).numpy()
+
+    @staticmethod
+    def _dflash_set(session, name: str, array: np.ndarray) -> None:
+        array = np.ascontiguousarray(array)
+        shared = session.port_map.shared_input_map.get(name)
+        if shared:
+            for physical in shared:
+                session.model.set_input(physical, array)
+        else:
+            session.model.set_input(session.port_map.resolve_input(name), array)
+
+    @staticmethod
+    def _dflash_run(session) -> None:
+        session.run()
+        session.sync()
+
+    def _dflash_mask(self, ctx_len: int) -> np.ndarray:
+        block = int(self.dflash_config["block_size"])
+        window = int(self.dflash_config["sliding_window"])
+        out_len = ((window + block - 1 + 15) // 16) * 16
+        mask = np.full((1, 1, block, out_len), -65504.0, dtype=np.float16)
+        count = min(int(ctx_len), window - 1)
+        for row in range(block):
+            mask[0, 0, row, count : count + block] = 0.0
+            start = max(0, count + row - window + 1)
+            mask[0, 0, row, start:count] = 0.0
+        return mask
+
+    def _dflash_ctx_run(self, features: np.ndarray, valid: int, current: int) -> None:
+        self._dflash_ensure_sessions()
+        bucket = 512 if current > 64 else 64
+        key = f"dctx{bucket}"
+        session = self._dflash_sessions[key]
+        padded = np.zeros((1, bucket, features.shape[-1]), dtype=np.float16)
+        padded[0, :current] = features[0, :current]
+        self._dflash_set(session, "features", padded)
+        self._dflash_set(session, "valid", np.array([valid], dtype=np.int32))
+        self._dflash_set(session, "current", np.array([current], dtype=np.int32))
+        self._dflash_run(session)
+
+    def _dflash_prefill_context(self, features: torch.Tensor) -> None:
+        self._dflash_ensure_sessions()
+        self._dflash_sessions["dctx512"].reset_caches()
+        np_features = features.detach().to(torch.float16).cpu().numpy()
+        total = int(np_features.shape[1])
+        offset = 0
+        while offset < total:
+            remaining = total - offset
+            if remaining >= 192:
+                n = min(512, remaining)
+            else:
+                n = min(64, remaining)
+            self._dflash_ctx_run(np_features[:, offset : offset + n], offset, n)
+            offset += n
+        self._dflash_ctx_len = total
+
+    def _dflash_append_context(self, features: np.ndarray, valid: int) -> None:
+        current = int(features.shape[1])
+        if current <= 0:
+            return
+        self._dflash_ctx_run(features, valid, current)
+        self._dflash_ctx_len = valid + current
+
+    def _dflash_propose(self, anchor: int, count: int) -> list[int]:
+        self._dflash_ensure_sessions()
+        block = int(self.dflash_config["block_size"])
+        session = self._dflash_sessions["dblock8"]
+        embeds = np.empty((1, block, 3072), dtype=np.float16)
+        embeds[0, 0] = self.embedding_weight[int(anchor)].detach().cpu().numpy().reshape(3072)
+        embeds[0, 1:] = self._dflash_mask_embedding
+        ctx_len = self._dflash_ctx_len
+        self._dflash_set(session, "embeds", embeds)
+        self._dflash_set(session, "valid", np.array([ctx_len], dtype=np.int32))
+        self._dflash_set(session, "current", np.array([block], dtype=np.int32))
+        self._dflash_set(session, "mask", self._dflash_mask(ctx_len))
+        self._dflash_run(session)
+        logits = session.model.get_output(session.port_map.resolve_output("logits")).numpy()
+        proj = session.model.get_output(session.port_map.resolve_output("proj")).numpy()
+        logits = logits.reshape(-1, 262144)[:count]
+        proj = proj.reshape(-1, 256)[:count]
+        top = torch.topk(
+            torch.from_numpy(logits.astype(np.float32)),
+            int(self.dflash_config["selector_top_k"]),
+            dim=-1,
+            sorted=False,
+        )
+        vals = top.values.numpy()
+        ids = top.indices.numpy().astype(np.int64)
+        prev = int(anchor)
+        proposed: list[int] = []
+        pred = self._dflash_predecessor
+        succ = self._dflash_successor
+        for row in range(count):
+            pred_vec = pred[prev].astype(np.float32) * proj[row].astype(np.float32)
+            succ_rows = succ[ids[row]].astype(np.float32)
+            scores = succ_rows @ pred_vec + vals[row]
+            choice = int(np.argmax(scores))
+            prev = int(ids[row][choice])
+            proposed.append(prev)
+        return proposed
+
+    def _dflash_init(self, features: torch.Tensor) -> None:
+        self._dflash_prefill_context(features)
+
+    @staticmethod
+    def _combine_taps(taps: list[torch.Tensor], hidden: torch.Tensor) -> torch.Tensor:
+        return torch.cat((*taps, hidden.to(torch.float16)), dim=-1)
 
     def _spec_init(
         self,
@@ -2254,6 +2431,7 @@ class NemoChonkModel(SessionOwner):
         hidden_all: torch.Tensor,
         prompt_logits: torch.Tensor,
         greedy: bool,
+        dflash_features: torch.Tensor | None = None,
     ) -> None:
         self._close_verify_sessions()
         self._close_decode_sessions(preserve_shared_caches=True)
@@ -2273,6 +2451,9 @@ class NemoChonkModel(SessionOwner):
             self._verify_activate_sparse(
                 self._sparse_scan_tag(self._spec_dsa_position + self.verify_length)
             )
+        if dflash_features is not None:
+            self._dflash_init(dflash_features)
+            return
         # Prime the MTP cache with the recent prompt context. The last prompt
         # token is left for the first draft step.
         self._reset_mtp_window()
@@ -2352,7 +2533,9 @@ class NemoChonkModel(SessionOwner):
             session.run()
             session.sync()
 
-    def _spec_verify_batch(self, tokens: list[int]) -> tuple[int, int, torch.Tensor]:
+    def _spec_verify_batch(
+        self, tokens: list[int]
+    ) -> tuple[int, int, torch.Tensor, torch.Tensor | None]:
         s = self.verify_length
         if self._spec_dsa_position + s > self.max_context_length:
             raise ValueError(f"context length {self.max_context_length} exceeded")
@@ -2360,7 +2543,7 @@ class NemoChonkModel(SessionOwner):
         if end > self.dsa_dense_limit:
             self._verify_activate_sparse(self._sparse_scan_tag(end))
         dsa_past = self._spec_dsa_position
-        argmax, hidden = self._verify_execute(tokens, s, dsa_past)
+        argmax, hidden, features = self._verify_execute(tokens, s, dsa_past)
         accepted = 1
         argmax_flat = argmax.reshape(-1).to(torch.int32).tolist()
         for index in range(1, s):
@@ -2372,7 +2555,7 @@ class NemoChonkModel(SessionOwner):
         hidden_used = hidden[:, :accepted].to(torch.float16).contiguous()
         self._verify_swap_states(accepted)
         self._spec_dsa_position = dsa_past + accepted
-        return accepted, pending, hidden_used
+        return accepted, pending, hidden_used, features
 
     # ------------------------------------------------------------------
     # MTP draft path (native single-layer SparseMQA + latent MoE)
@@ -2499,6 +2682,7 @@ class NemoChonkModel(SessionOwner):
         repetition_penalty: float = 1.0,
         seed: int | None = None,
         use_mtp: bool = False,
+        use_dflash: bool = False,
         reasoning_effort: str = "high",
         on_token: Any | None = None,
     ) -> tuple[str, dict[str, Any]]:
@@ -2539,8 +2723,18 @@ class NemoChonkModel(SessionOwner):
         )
         sampling.validate()
         argmax_mode = sampling.greedy and repetition_penalty == 1.0 and self.tail_fused
+        dflash_mode = bool(
+            use_dflash
+            and self.dflash_available
+            and self.verify_available
+            and sampling.greedy
+            and repetition_penalty == 1.0
+            and self.prefill_available
+            and len(ids) >= 4
+            and len(ids) + self.verify_length <= self.dsa_dense_limit
+        )
         use_spec = bool(
-            use_mtp
+            (use_mtp or dflash_mode)
             and self.verify_available
             and sampling.greedy
             and repetition_penalty == 1.0
@@ -2548,6 +2742,8 @@ class NemoChonkModel(SessionOwner):
             and len(token_embeds) >= 4
             and len(ids) + self.verify_length <= self.dsa_dense_limit
         )
+        if not use_spec:
+            dflash_mode = False
         start = time.perf_counter()
         logits = None
         hidden = None
@@ -2555,10 +2751,11 @@ class NemoChonkModel(SessionOwner):
         if self.prefill_available and len(token_embeds) >= 4:
             logits, hidden_all = self._prefill_prompt(
                 token_embeds,
-                need_all_hidden=use_mtp,
+                need_all_hidden=use_mtp or dflash_mode,
                 greedy=argmax_mode,
                 token_ids=ids if image_embeds is None else None,
                 handoff=not use_spec,
+                capture_dflash=dflash_mode,
             )
             hidden = hidden_all[:, -1:]
             if use_mtp and not use_spec:
@@ -2575,7 +2772,14 @@ class NemoChonkModel(SessionOwner):
                     self._mtp_prime(ids[token_index + 1], hidden)
         if use_spec:
             assert hidden_all is not None and logits is not None
-            self._spec_init(ids, token_embeds, hidden_all, logits, argmax_mode)
+            self._spec_init(
+                ids,
+                token_embeds,
+                hidden_all,
+                logits,
+                argmax_mode,
+                dflash_features=(self._prefill_taps if dflash_mode else None),
+            )
         prefill_seconds = time.perf_counter() - start
         generated: list[int] = []
         mtp_proposed = 0
@@ -2596,39 +2800,50 @@ class NemoChonkModel(SessionOwner):
                         self._reset_mtp_window()
                         position = 0
                     drafts: list[int] = []
-                    draft_token = int(self._spec_pending)
-                    target_hidden = self._spec_last_hidden
-                    for offset in range(s - 1):
-                        need_hidden = offset + 1 < s - 1
-                        next_hidden, draft_logits = self._mtp_draft_step(
-                            draft_token,
-                            target_hidden,
-                            position + offset,
-                            argmax_only=True,
-                            with_hidden=need_hidden,
-                        )
-                        assert draft_logits is not None
-                        if draft_logits.numel() == 1:
-                            draft_token = int(draft_logits.item())
-                        else:
-                            draft_token = int(torch.argmax(draft_logits.reshape(-1)).item())
-                        drafts.append(draft_token)
-                        target_hidden = next_hidden
+                    if dflash_mode:
+                        drafts = self._dflash_propose(int(self._spec_pending), s - 1)
+                        dflash_valid = self._spec_dsa_position
+                    else:
+                        draft_token = int(self._spec_pending)
+                        target_hidden = self._spec_last_hidden
+                        for offset in range(s - 1):
+                            need_hidden = offset + 1 < s - 1
+                            next_hidden, draft_logits = self._mtp_draft_step(
+                                draft_token,
+                                target_hidden,
+                                position + offset,
+                                argmax_only=True,
+                                with_hidden=need_hidden,
+                            )
+                            assert draft_logits is not None
+                            if draft_logits.numel() == 1:
+                                draft_token = int(draft_logits.item())
+                            else:
+                                draft_token = int(torch.argmax(draft_logits.reshape(-1)).item())
+                            drafts.append(draft_token)
+                            target_hidden = next_hidden
                     batch_tokens = [self._spec_pending, *drafts]
-                    accepted, pending_next, hidden_used = self._spec_verify_batch(batch_tokens)
+                    accepted, pending_next, hidden_used, verify_features = self._spec_verify_batch(batch_tokens)
                     mtp_batches += 1
                     mtp_accepted += accepted
                     mtp_full_accept += int(accepted == s)
                     mtp_proposed += len(drafts)
                     mtp_matched += max(0, accepted - 1)
-                    for index in range(accepted - 1):
-                        # After accepting draft tokens, append their transitions to
-                        # the MTP KV cache with the preceding target hidden.
-                        self._mtp_cache_prep(
-                            batch_tokens[index + 1],
-                            hidden_used[:, index : index + 1].contiguous(),
-                            position + 1 + index,
+                    if dflash_mode:
+                        assert verify_features is not None
+                        self._dflash_append_context(
+                            verify_features[:, :accepted].to(torch.float16).numpy(),
+                            int(dflash_valid),
                         )
+                    else:
+                        for index in range(accepted - 1):
+                            # After accepting draft tokens, append their transitions to
+                            # the MTP KV cache with the preceding target hidden.
+                            self._mtp_cache_prep(
+                                batch_tokens[index + 1],
+                                hidden_used[:, index : index + 1].contiguous(),
+                                position + 1 + index,
+                            )
                     self.mtp_position = position + accepted
                     self._spec_last_hidden = hidden_used[:, accepted - 1 : accepted].contiguous()
                     self._spec_pending = pending_next
@@ -2765,6 +2980,7 @@ class NemoChonkModel(SessionOwner):
             repetition_penalty=params.repetition_penalty,
             seed=params.seed,
             use_mtp=False,
+            use_dflash=bool(self.dflash_available and os.environ.get("NEMOCHONK_USE_DFLASH", "1") != "0"),
             reasoning_effort=reasoning_effort,
             on_token=on_token,
         )

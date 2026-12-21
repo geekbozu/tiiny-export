@@ -20,7 +20,8 @@ class NemoChonkWeightResolver(CraftWeightResolver):
     _SSFP4_CLIP_RATIO = 0.9
     _CACHE_POLICY = "nemochonk_ssfp4_clip09_v1"
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, extra_dirs=(), **kwargs) -> None:
+        self._extra_dirs = tuple(extra_dirs)
         super().__init__(*args, **kwargs)
         if self.cache_dir is not None:
             self._cache_implementation = hashlib.sha256(
@@ -53,8 +54,20 @@ class NemoChonkWeightResolver(CraftWeightResolver):
     def _load_index(self) -> dict[str, str]:
         path = self.model_dir / "consolidated.safetensors.index.json"
         if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8"))["weight_map"]
-        return super()._load_index()
+            index = dict(json.loads(path.read_text(encoding="utf-8"))["weight_map"])
+        else:
+            index = dict(super()._load_index())
+        if self._extra_dirs:
+            from pathlib import Path
+
+            from safetensors import safe_open
+
+            for directory in self._extra_dirs:
+                for extra in sorted(Path(directory).glob("*.safetensors")):
+                    with safe_open(str(extra), framework="np") as handle:
+                        for key in handle.keys():
+                            index[f"dflash.{key}"] = str(extra)
+        return index
 
     @staticmethod
     def _normalize_expert_source(name: str) -> str:
@@ -71,6 +84,16 @@ class NemoChonkWeightResolver(CraftWeightResolver):
         return name
 
     def _checkpoint_location(self, name: str):
+        if name.startswith("dflash."):
+            from pathlib import Path
+
+            relative = self._index.get(name)
+            if relative is None:
+                raise FileNotFoundError(f"checkpoint tensor {name!r} not found in DFlash draft")
+            path = Path(relative)
+            if not path.is_absolute():
+                path = self.model_dir / path
+            return path, name.removeprefix("dflash.")
         return super()._checkpoint_location(self._normalize_expert_source(name))
 
 

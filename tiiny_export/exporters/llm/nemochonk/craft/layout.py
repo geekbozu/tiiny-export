@@ -119,6 +119,15 @@ def sparse_scan_info(key: str) -> tuple[str, int | None]:
 
 
 INT8_EXPERT_RECORD_BYTES = 4096 * 768 * 2 + 4096 * 4 + 768 * 4
+DFLASH_TARGET_ARCH_LAYERS = (5, 21, 39, 57, 72)
+DFLASH_TAP_BLOCKS = (3, 12, 22, 32)
+DFLASH_BLOCK_SIZE = 8
+DFLASH_CTX_LENGTHS = (512, 64)
+DFLASH_CACHE_CAPACITY = 2560
+DFLASH_KEYS = (
+    *(f"dctx{length}" for length in DFLASH_CTX_LENGTHS),
+    f"dblock{DFLASH_BLOCK_SIZE}",
+)
 
 
 def fused_chunk_map() -> dict[str, tuple[int, ...]]:
@@ -138,7 +147,7 @@ def int8_expert_specs(resident: int = RESIDENT_EXPERTS) -> tuple[tuple[str, int,
     return tuple(specs)
 
 
-def graph_keys() -> dict[str, list[str]]:
+def graph_keys(*, dflash: bool = False) -> dict[str, list[str]]:
     llm = [
         PREFIX_CHUNK_KEY,
         PREFIX_CHUNK_SPARSE_KEY,
@@ -155,6 +164,7 @@ def graph_keys() -> dict[str, list[str]]:
         *TAIL_VERIFY_KEYS,
         "vt34_post_35_36_pre_sparse",
         *SPARSE_SCAN_KEYS,
+        *(DFLASH_KEYS if dflash else ()),
     ]
     mtp = ["mtp_pre", "mtp_post", "mtp_post_hidden", "mtp_post_argmax", "mtp_prime"]
     vision = ["v_patch", *(f"v_b{layer:02d}" for layer in range(VISION_LAYERS)), "v_post"]

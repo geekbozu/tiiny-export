@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +11,14 @@ import tiiny_ir as tir
 from tiiny_export.exporters.common.craft import (
     CraftGraphSpec,
     LookupAsset,
+    QuantPrecision,
     default_llm_build_options,
     format_graph_name,
     materialize_lookup_assets,
 )
 from tiiny_export.exporters.common.craft.pipeline import CraftExportPipeline, GraphEntry
 from tiiny_export.exporters.llm.nemochonk.craft import graph as graph_builders
+from tiiny_export.exporters.llm.nemochonk.craft.dflash import DFlashBlockGraph, DFlashConfig, DFlashCtxGraph
 from tiiny_export.exporters.llm.nemochonk.craft.fused import (
     build_fused_chunk_graph,
     build_pre33_packed_graph,
@@ -23,6 +26,9 @@ from tiiny_export.exporters.llm.nemochonk.craft.fused import (
     chunk_blocks,
 )
 from tiiny_export.exporters.llm.nemochonk.craft.layout import (
+    DFLASH_BLOCK_SIZE,
+    DFLASH_CACHE_CAPACITY,
+    DFLASH_KEYS,
     MTP_PRIME_SEQUENCE_LENGTH,
     PREFILL_LARGE_KEYS,
     PREFILL_LARGE_SEQUENCE_LENGTH,
@@ -61,12 +67,14 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
         bits: int = 4,
         vision_patches: int = 512,
         expert_resident: int = 0,
+        dflash_model_dir: str | None = None,
     ) -> None:
         super().__init__(model_dir=model_dir, model_name=model_name)
         self.context_length = int(context_length)
         self.bits = int(bits)
         self.vision_patches = int(vision_patches)
         self.expert_resident = int(expert_resident)
+        self.dflash_model_dir = dflash_model_dir or None
         if self.bits not in (4, 8):
             raise ValueError("bits must be 4 or 8")
         if self.vision_patches < 512 or self.vision_patches % 64:
@@ -85,11 +93,25 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
             "bits": self.bits,
             "vision_patches": self.vision_patches,
             "expert_resident": self.expert_resident,
+            "dflash_model_dir": self.dflash_model_dir,
         }
+
+    @cached_property
+    def dflash_config(self) -> DFlashConfig | None:
+        if not self.dflash_model_dir:
+            return None
+        config = DFlashConfig.from_model_dir(self.dflash_model_dir)
+        config.validate(context_length=self.context_length, block_size=DFLASH_BLOCK_SIZE)
+        if config.sliding_window <= 0:
+            raise ValueError("DFlash sliding_window must be positive")
+        return config
 
     def create_resolver(self, weight_group, registry, params_cache_dir):
         del weight_group
-        return NemoChonkWeightResolver(self.model_dir, registry, cache_size=0, cache_dir=params_cache_dir)
+        extra = (self.dflash_model_dir,) if self.dflash_model_dir else ()
+        return NemoChonkWeightResolver(
+            self.model_dir, registry, cache_size=0, cache_dir=params_cache_dir, extra_dirs=extra
+        )
 
     def compile_options(self) -> tir.BuildOptions:
         return default_llm_build_options(num_layers=1, cache_hmfp=False, jobs=4)
@@ -105,6 +127,35 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
         component, weight_group = self._component_and_weight(key)
         name = format_graph_name(self.model_name, component, key)
         base_key, scan_length = sparse_scan_info(key)
+        if key in DFLASH_KEYS:
+            dcfg = self.dflash_config
+            if dcfg is None:
+                raise RuntimeError(f"{key} requested without dflash_model_dir")
+            precision = QuantPrecision(
+                attention_weights=self.bits,
+                ffn_weights=self.bits,
+                head_weights=8,
+                attention_qkvp=8,
+            )
+            if key.startswith("dctx"):
+                length = int(key.removeprefix("dctx"))
+                graph = DFlashCtxGraph(dcfg, length, self.context_length, DFLASH_CACHE_CAPACITY, precision)
+            else:
+                graph = DFlashBlockGraph(
+                    dcfg, DFLASH_BLOCK_SIZE, self.context_length, DFLASH_CACHE_CAPACITY, precision
+                )
+            definition = graph.definition
+            return CraftGraphSpec(
+                component="llm",
+                bucket=key,
+                name=name,
+                weight_group="llm",
+                program=definition.program,
+                registry=definition.weight_registry,
+                compile_options=default_llm_build_options(
+                    num_layers=dcfg.num_hidden_layers, cache_hmfp=False, jobs=4
+                ),
+            )
         if key == "head":
             graph = graph_builders.build_head_probe_graph(bits=self.bits, name=name)
         elif key == "readout":
@@ -248,8 +299,11 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
             outputs=graph.outputs,
         )
 
+    def _keys(self) -> dict[str, list[str]]:
+        return graph_keys(dflash=self.dflash_model_dir is not None)
+
     def graph_entries(self) -> tuple[GraphEntry, ...]:
-        keys = graph_keys()
+        keys = self._keys()
         names: list[str] = [*keys["llm"], *keys["mtp"], *keys["vision_encoder"]]
         return tuple(GraphEntry(self._name_for_key(key), lambda key=key: self._build_key(key)) for key in names)
 
@@ -258,7 +312,8 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
         return format_graph_name(self.model_name, component, key)
 
     def build_graph(self, graph_name: str) -> CraftGraphSpec | None:
-        for key in (*graph_keys()["llm"], *graph_keys()["mtp"], *graph_keys()["vision_encoder"]):
+        keys = self._keys()
+        for key in (*keys["llm"], *keys["mtp"], *keys["vision_encoder"]):
             if self._name_for_key(key) == graph_name:
                 return self._build_key(key)
         return None
@@ -290,6 +345,7 @@ def export_full_bundle(
     bits: int = 4,
     vision_patches: int = 512,
     expert_resident: int = 0,
+    dflash_model_dir: str | None = None,
     debug_dir: str | None = None,
     max_concurrent: int | None = None,
 ):
@@ -300,6 +356,7 @@ def export_full_bundle(
         bits=bits,
         vision_patches=vision_patches,
         expert_resident=expert_resident,
+        dflash_model_dir=dflash_model_dir,
     )
     return pipeline.export_bundle(
         output_dir=output_dir,

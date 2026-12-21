@@ -34,7 +34,7 @@ from tiiny_craft.ops.indexing import GatherElements
 from tiiny_craft.ops.tensor import Slice
 from tiiny_export.exporters.common.craft.graph import GraphBuilder
 
-from .layout import BLOCKS, VERIFY_SEQUENCE_LENGTH
+from .layout import BLOCKS, DFLASH_TAP_BLOCKS, VERIFY_SEQUENCE_LENGTH
 from .model import (
     NemoChonkArgmax,
     NemoChonkAttentionOnlyBlock,
@@ -187,6 +187,31 @@ class NemoChonkDSAMoEPreVerify(NemoChonkMoEPre):
         latent = self.routed_down(shortcut)
         shared = self.shared(ffn_in)
         return after_attn, latent, shared, scores, indices, cache_sample
+
+
+class NemoChonkDSAMoEPreVerifyTap(NemoChonkDSAMoEPreVerify):
+    """Verify block that also exposes its pre-attention hidden as a DFlash tap."""
+
+    def forward(
+        self,
+        streams: Tensor,
+        key_cache: Tensor,
+        value_cache: Tensor,
+        indexer_key_cache: Tensor,
+        past_len: Tensor,
+        current_len: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        mixer_in = self.input_norm(self.attention_connection.read(streams))
+        mixer_out, cache_sample = self.mixer(
+            mixer_in, key_cache, value_cache, indexer_key_cache, past_len, current_len
+        )
+        after_attn = self.attention_connection.write(streams, mixer_out)
+        ffn_in = self.ffn_norm(self.ffn_connection.read(after_attn))
+        shortcut = self.shortcut_norm(self.shortcut_reader.read(streams))
+        scores, indices = self.router(shortcut)
+        latent = self.routed_down(shortcut)
+        shared = self.shared(ffn_in)
+        return mixer_in, after_attn, latent, shared, scores, indices, cache_sample
 
 
 class NemoChonkMoEMul(nn.Module):
@@ -510,8 +535,10 @@ def build_prefix_verify_graph(
                 after, latent, shared, scores, indices = result[:5]
                 _add_gdp_output_values(out_values, result[5:], index, s)
             else:
+                tap_slot = DFLASH_TAP_BLOCKS.index(index) if index in DFLASH_TAP_BLOCKS else None
+                pre_cls = NemoChonkDSAMoEPreVerifyTap if tap_slot is not None else NemoChonkDSAMoEPreVerify
                 pre_stage = builder.stage(
-                    NemoChonkDSAMoEPreVerify(
+                    pre_cls(
                         attn_prefix=block.attn_prefix,
                         ffn_prefix=block.ffn_prefix or "",
                         sequence_length=s,
@@ -524,7 +551,7 @@ def build_prefix_verify_graph(
                     ),
                     prefix=f"{bkey}.pre",
                 )
-                after, latent, shared, scores, indices, cache_sample = graph.call(
+                pre_out = graph.call(
                     pre_stage,
                     streams,
                     vals[f"key_cache_{index}"],
@@ -532,8 +559,14 @@ def build_prefix_verify_graph(
                     vals[f"indexer_key_cache_{index}"],
                     vals["past_len"],
                     vals["current_len"],
-                    outputs=6,
+                    outputs=7 if tap_slot is not None else 6,
                 )
+                if tap_slot is not None:
+                    tap_value, after, latent, shared, scores, indices, cache_sample = pre_out
+                    out_values[f"tap_{tap_slot}"] = tap_value
+                    outputs[f"tap_{tap_slot}"] = tir.TensorSpec((1, s, 3072))
+                else:
+                    after, latent, shared, scores, indices, cache_sample = pre_out
                 cache_samples[f"cache_sample_{index}"] = cache_sample
             prob_stage = builder.stage(
                 NemoChonkRouteProbabilities(num_experts=512, top_k=10, sequence_length=s),
