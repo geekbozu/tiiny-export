@@ -187,3 +187,14 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
 - Code prompt (192 tokens, reasoning+code): DFlash **14.05 tok/s** vs plain 11.95 (**+17.6%**); verify **130.3 ms** (S4 151.6), propose 21.4 ms, append 3.1 ms, acceptance **2.182** (`{1:25,2:22,3:41}`).
 - Code-prompt plain vs DFlash first divergence is **token40: 96715 vs 74346** — identical to S4 DFlash output, confirming draft size is not causing the parity failure; target verify path differs numerically from plain decode.
 - S=2 tradeoff from S=4/S=3 histograms: capping code acceptance at2 would drop 41/88 batch accepts of 3 -> mean 1.716, needing >21% verify savings; S=2 chunk0 is 19% faster than S=3. Math S=2 cap1.40 vs S=3 1.667 (16% drop) ~comparable to 19% latency save. S=3 is the best balanced draft depth, especially for code.
+
+### Proper 1K-input + full-output acceptance tests (S=3 package)
+
+- Protocol: ~1K prompt tokens, `max_new_tokens=2048`, greedy, `reasoning_effort=low`, stop on EOS; measure acceptance overall and split by pre-reasoning-end vs answer phase.
+- **Code scenario** (981 prompt tokens; plain generated 335 tokens with 223 reasoning tokens; DFlash generated 243 tokens with 131 reasoning tokens, both completed answer):
+  - Plain: decode 28.76 s, **11.65 tok/s**
+  - DFlash S=3: decode 18.75 s, **12.96 tok/s (+11.2%)**
+  - Acceptance overall **2.122** across 115 batches (`{1:37, 2:27, 3:51}`); pre-answer phase **1.845**, answer/code phase **2.568**
+  - Per batch: verify 136.4 ms, propose 23.1 ms, append 3.1 ms
+  - Matches the published DFlash2 Python expectation 2.133; draft quantization/selector validated. Both produced the `merge_sorted` code block (410 answer chars).
+- S=3 needle full-output test is running; S=2 (`draft1`) full package build also running.
