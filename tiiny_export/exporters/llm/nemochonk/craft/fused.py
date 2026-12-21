@@ -5,7 +5,7 @@ from __future__ import annotations
 import tiiny_ir as tir
 
 from tiiny_export.exporters.common.craft.graph import ComponentGraph, GraphBuilder
-from tiiny_export.exporters.llm.nemochonk.craft.layout import (
+from tiiny_export.exporters.llm.nemochonk.layout import (
     BLOCKS,
     PREFIX_BLOCKS,
     PREFIX_CHUNK_KEY,

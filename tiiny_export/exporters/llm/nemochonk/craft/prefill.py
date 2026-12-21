@@ -30,7 +30,7 @@ from tiiny_craft import (
 from tiiny_craft.ops.tensor import Slice
 from tiiny_export.exporters.common.craft.graph import GraphBuilder
 
-from .layout import BLOCKS, DFLASH_TAP_BLOCKS, PREFILL_SEQUENCE_LENGTH
+from ..layout import BLOCKS, DFLASH_TAP_BLOCKS, PREFILL_SEQUENCE_LENGTH
 from .model import (
     NemoChonkAttentionOnlyBlock,
     NemoChonkDenseBlock,

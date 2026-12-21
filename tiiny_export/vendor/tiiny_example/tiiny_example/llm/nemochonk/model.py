@@ -74,6 +74,7 @@ class NemoChonkModel(SessionOwner):
         self._embedding_resident = False
         self._overflow_resident = False
         self.llm_graphs = config["llm_graphs"]
+        self.verify_prefix_chunks = tuple(str(key) for key in config.get("verify_prefix_chunks", ()))
         dflash = config.get("dflash") or {}
         self.dflash_config = dflash if isinstance(dflash, dict) else {}
         self.dflash_available = bool(
@@ -98,7 +99,7 @@ class NemoChonkModel(SessionOwner):
             )
         )
         self._verify_keys = (
-            "vpre",
+            *(self.verify_prefix_chunks or ("vpre",)),
             "vt33_pre",
             "vt33_post_34_pre",
             "vt34_post_35_36_pre",
@@ -2165,16 +2166,28 @@ class NemoChonkModel(SessionOwner):
     def _vout(session, name: str) -> torch.Tensor:
         return session.output(name).detach().clone()
 
+    def _verify_prefix_keys(self) -> tuple[str, ...]:
+        if getattr(self, "_verify_sparse_active", False):
+            return (self._verify_variant_key("vpre"),)
+        return self.verify_prefix_chunks or ("vpre",)
+
+    def _verify_prefix_entries(self) -> list[tuple[str, Any]]:
+        return [(key, self._verify_sessions[key]) for key in self._verify_prefix_keys()]
+
+    @staticmethod
+    def _logical_inputs(session) -> tuple[str, ...]:
+        return session.logical_input_names if hasattr(session, "logical_input_names") else tuple(session.input_names)
+
     def _verify_write_state_inputs(self, overrides: dict[tuple[str, str], np.ndarray] | None = None) -> None:
         sessions = self._verify_sessions
         overrides = overrides or {}
-        vpre_key = self._verify_variant_key("vpre")
-        vpre = sessions[vpre_key]
-        for index in range(33):
-            if BLOCKS[index][1] != "gdp":
-                continue
-            for prefix in ("conv", "state"):
-                name = f"{prefix}_{index}"
+        for vpre_key, vpre in self._verify_prefix_entries():
+            for name in self._logical_inputs(vpre):
+                if not name.startswith(("conv_", "state_")):
+                    continue
+                index = int(name.split("_", 1)[1])
+                if index >= 33 or BLOCKS[index][1] != "gdp":
+                    continue
                 value = overrides.get((vpre_key, name))
                 if value is None:
                     value = self._prefill_saved.get(("ppre", name))
@@ -2224,21 +2237,25 @@ class NemoChonkModel(SessionOwner):
                 pairs.append((f"state_{index}", state_names))
             return pairs
 
-        self._verify_swaps[self._verify_variant_key("vpre")] = add_pairs(
-            index for index in range(33) if BLOCKS[index][1] == "gdp"
-        )
+        for vpre_key, vpre in self._verify_prefix_entries():
+            indices = sorted(
+                {
+                    int(name.split("_", 1)[1])
+                    for name in self._logical_inputs(vpre)
+                    if name.startswith(("conv_", "state_")) and int(name.split("_", 1)[1]) < 33
+                }
+            )
+            self._verify_swaps[vpre_key] = add_pairs(indices)
         for key, indices in self._VERIFY_TAIL_SWAPS.items():
             self._verify_swaps[self._verify_variant_key(key)] = add_pairs(indices)
 
     def _verify_reset_dsa(self) -> None:
         if not self._verify_sessions:
             return
-        vpre = self._verify_sessions["vpre"]
-        for index in range(33):
-            if BLOCKS[index][1] != "dsa":
-                continue
-            vpre.zero_input(f"key_cache_{index}")
-            vpre.zero_input(f"value_cache_{index}")
+        for _, vpre in self._verify_prefix_entries():
+            for name in self._logical_inputs(vpre):
+                if name.startswith(("key_cache_", "value_cache_")):
+                    vpre.zero_input(name)
         session = self._verify_sessions["vt34_post_35_36_pre"]
         session.zero_input("key_cache_36")
         session.zero_input("value_cache_36")
@@ -2270,28 +2287,32 @@ class NemoChonkModel(SessionOwner):
 
     def _verify_switch_sparse(self, tag: str, *, initial: bool = False) -> None:
         if initial:
-            old_keys = ("vpre", "vt34_post_35_36_pre")
+            old_prefix_keys = self.verify_prefix_chunks or ("vpre",)
+            old_tail_key = "vt34_post_35_36_pre"
         else:
-            old_keys = self._verify_variant_key("vpre"), self._verify_variant_key("vt34_post_35_36_pre")
-            self._verify_sparse_tag = tag
+            old_prefix_keys = (self._verify_variant_key("vpre"),)
+            old_tail_key = self._verify_variant_key("vt34_post_35_36_pre")
         self._verify_sparse_tag = tag
-        new_keys = (
-            f"vpre_sparse{tag}",
-            f"vt34_post_35_36_pre_sparse{tag}",
-        )
-        for sparse_key, source_key in zip(new_keys, old_keys, strict=True):
-            sparse = self._verify_session(sparse_key)
-            source = self._verify_sessions[source_key]
-            names = (
-                sparse.logical_input_names
-                if hasattr(sparse, "logical_input_names")
-                else sparse.input_names
-            )
-            for name in names:
-                if name.startswith(("conv_", "state_")) or name in ("conv", "state"):
-                    sparse.set_runtime_input(
+        new_prefix_key = f"vpre_sparse{tag}"
+        new_tail_key = f"vt34_post_35_36_pre_sparse{tag}"
+        sources = [self._verify_sessions[key] for key in old_prefix_keys if key in self._verify_sessions]
+        sparse_prefix = self._verify_session(new_prefix_key)
+        for name in self._logical_inputs(sparse_prefix):
+            if not (name.startswith(("conv_", "state_")) or name in ("conv", "state")):
+                continue
+            for source in sources:
+                if source.has_input(name):
+                    sparse_prefix.set_runtime_input(
                         name, source.model.get_dev_input(source.port_map.resolve_input(name))
                     )
+                    break
+        sparse_tail = self._verify_session(new_tail_key)
+        source_tail = self._verify_sessions[old_tail_key]
+        for name in self._logical_inputs(sparse_tail):
+            if name.startswith(("conv_", "state_")) or name in ("conv", "state"):
+                sparse_tail.set_runtime_input(
+                    name, source_tail.model.get_dev_input(source_tail.port_map.resolve_input(name))
+                )
         self._verify_init_swaps()
 
     def _verify_execute(
@@ -2314,13 +2335,29 @@ class NemoChonkModel(SessionOwner):
             self._vset(session, "current_len", current_len)
             self._vset(session, "linear_mask", linear_mask)
 
-        vpre = sessions[self._verify_variant_key("vpre")]
-        self._vset(vpre, "streams", streams)
-        self._vset(vpre, "past_len", past_len)
-        set_common(vpre)
-        self._vrun(vpre)
-        capture_taps = bool(self.dflash_available and vpre.has_output("tap_0"))
-        tap_tensors = [self._vout(vpre, f"tap_{i}").to(torch.float16) for i in range(4)] if capture_taps else []
+        prefix_entries = self._verify_prefix_entries()
+        first_key, first = prefix_entries[0]
+        self._vset(first, "streams", streams)
+        if first.has_input("past_len"):
+            self._vset(first, "past_len", past_len)
+        set_common(first)
+        self._vrun(first)
+        vpre = first
+        for key, session in prefix_entries[1:]:
+            self._valias(session, "streams", vpre, "streams")
+            if session.has_input("past_len"):
+                self._vset(session, "past_len", past_len)
+            set_common(session)
+            self._vrun(session)
+            vpre = session
+        capture_taps = bool(self.dflash_available and any(session.has_output("tap_0") for _, session in prefix_entries))
+        tap_tensors = []
+        if capture_taps:
+            for index in range(4):
+                for _, session in prefix_entries:
+                    if session.has_output(f"tap_{index}"):
+                        tap_tensors.append(self._vout(session, f"tap_{index}").to(torch.float16))
+                        break
 
         def route_from(pre_session, block_index: int) -> torch.Tensor:
             latent = self._vout(pre_session, "latent")

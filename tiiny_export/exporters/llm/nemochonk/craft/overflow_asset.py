@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-from tiiny_export.exporters.llm.nemochonk.craft.layout import BLOCKS, MTP_PREFIX
+from tiiny_export.exporters.llm.nemochonk.layout import BLOCKS, MTP_PREFIX
 
 
 def _moe_prefixes() -> list[str]:

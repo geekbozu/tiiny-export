@@ -6,8 +6,8 @@ import pytest
 
 from tiiny_craft.weights.registry import BindingRegistry
 from tiiny_export.exporters.llm.nemochonk.craft.full_export import NemoChonkFullCraftPipeline
-from tiiny_export.exporters.llm.nemochonk.craft.layout import graph_keys
 from tiiny_export.exporters.llm.nemochonk.craft.specs import build_component_specs
+from tiiny_export.exporters.llm.nemochonk.layout import graph_keys
 from tiiny_export.exporters.llm.nemochonk.specs import MODELS
 
 
@@ -42,7 +42,11 @@ def test_full_declarations_cover_text_vision_and_mtp() -> None:
         "pt36_post_37_pre_512",
         "pt37_post_38_39_head_512",
         "pt34_post_35_36_pre_sparse",
-        "vpre",
+        "vpre_0",
+        "vpre_1",
+        "vpre_2",
+        "vpre_3",
+        "vpre_4",
         "vpre_sparse",
         "vt33_pre",
         "vt33_post_34_pre",
@@ -89,7 +93,7 @@ def test_runtime_layout_matches_exporter_layout() -> None:
     pytest.importorskip("tiiny_example")
     from tiiny_example.llm.nemochonk.layout import BLOCKS as runtime_blocks
 
-    from tiiny_export.exporters.llm.nemochonk.craft.layout import BLOCKS as exporter_blocks
+    from tiiny_export.exporters.llm.nemochonk.layout import BLOCKS as exporter_blocks
 
     expected = tuple(
         (block.index, block.attention, block.attn_prefix, block.ffn_kind, block.ffn_prefix)

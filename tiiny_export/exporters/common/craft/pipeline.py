@@ -34,6 +34,7 @@ from tiiny_export.exporters.common.craft.artifacts import (
     materialize_lookup_assets,
 )
 from tiiny_export.exporters.common.craft.inspect import emit_program_artifacts, record_compilation
+from tiiny_export.exporters.common.craft.pack_cache import transform_output_cache
 from tiiny_export.exporters.common.craft.scheduler import (
     compute_worker_jobs,
     graph_block_signatures,
@@ -748,9 +749,10 @@ class CraftExportPipeline:
                             f"prepared {warmed} quantized weight(s) for {weight_group} "
                             f"in {fmt_elapsed(time.monotonic() - t_pre)}",
                         )
-                package = tir.export_package(
-                    group_compiled, resolver, package_dir, **({"jobs": jobs} if jobs is not None else {})
-                )
+                with transform_output_cache(resolver, jobs=jobs):
+                    package = tir.export_package(
+                        group_compiled, resolver, package_dir, **({"jobs": jobs} if jobs is not None else {})
+                    )
             pack_elapsed = time.monotonic() - t0
             reads_delta = (sum(resolver.reads.values()) - reads_before) if hasattr(resolver, "reads") else 0
             bin_size = package.weights.stat().st_size if package.weights.is_file() else 0

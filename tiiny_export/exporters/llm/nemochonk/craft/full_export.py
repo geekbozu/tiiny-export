@@ -25,23 +25,6 @@ from tiiny_export.exporters.llm.nemochonk.craft.fused import (
     build_tail_fused_graph,
     chunk_blocks,
 )
-from tiiny_export.exporters.llm.nemochonk.craft.layout import (
-    DFLASH_BLOCK_SIZE,
-    DFLASH_CACHE_CAPACITY,
-    DFLASH_KEYS,
-    MTP_PRIME_SEQUENCE_LENGTH,
-    PREFILL_LARGE_KEYS,
-    PREFILL_LARGE_SEQUENCE_LENGTH,
-    PREFIX_BLOCKS,
-    PREFIX_PREFILL_KEY,
-    PREFIX_VERIFY_KEY,
-    TAIL_FUSED_KEYS,
-    TAIL_PREFILL_KEYS,
-    TAIL_VERIFY_KEYS,
-    VERIFY_SEQUENCE_LENGTH,
-    graph_keys,
-    sparse_scan_info,
-)
 from tiiny_export.exporters.llm.nemochonk.craft.prefill import (
     PREFILL_SEQUENCE_LENGTH,
     build_prefix_prefill_graph,
@@ -53,6 +36,24 @@ from tiiny_export.exporters.llm.nemochonk.craft.verify import (
     build_tail_verify_graph,
 )
 from tiiny_export.exporters.llm.nemochonk.craft.weights import NemoChonkWeightResolver
+from tiiny_export.exporters.llm.nemochonk.layout import (
+    DFLASH_BLOCK_SIZE,
+    DFLASH_CACHE_CAPACITY,
+    DFLASH_KEYS,
+    MTP_PRIME_SEQUENCE_LENGTH,
+    PREFILL_LARGE_KEYS,
+    PREFILL_LARGE_SEQUENCE_LENGTH,
+    PREFIX_BLOCKS,
+    PREFIX_PREFILL_KEY,
+    PREFIX_VERIFY_CHUNK_KEYS,
+    PREFIX_VERIFY_CHUNK_SPANS,
+    TAIL_FUSED_KEYS,
+    TAIL_PREFILL_KEYS,
+    TAIL_VERIFY_KEYS,
+    VERIFY_SEQUENCE_LENGTH,
+    graph_keys,
+    sparse_scan_info,
+)
 
 
 class NemoChonkFullCraftPipeline(CraftExportPipeline):
@@ -264,11 +265,14 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
                 scan_length=scan_length,
                 name=name,
             )
-        elif key == PREFIX_VERIFY_KEY or base_key == "vpre_sparse":
+        elif key in PREFIX_VERIFY_CHUNK_KEYS or base_key == "vpre_sparse":
+            block_start, block_count = PREFIX_VERIFY_CHUNK_SPANS.get(key, (0, len(PREFIX_BLOCKS)))
             graph = build_prefix_verify_graph(
                 bits=self.bits,
                 context_length=self.context_length,
                 sequence_length=VERIFY_SEQUENCE_LENGTH,
+                block_start=block_start,
+                block_count=block_count,
                 sparse=base_key == "vpre_sparse",
                 scan_length=scan_length,
                 name=name,

@@ -1,0 +1,116 @@
+# NemoChonk Performance Ledger (2026-12-21)
+
+Running experiment log for NemoChonk verify/prefill/DFlash/CPU-expert performance.
+Keep measured numbers, rejected ideas, and next hypotheses here so later sessions do not re-test them.
+
+## Hardware / baseline facts
+
+- XH2: 2 cores, 4 tiles/core, 4 RISC-V harts/tile @1400 MHz; 4 MiB SM/tile; GM estimate ~95 GB/s (1 core), ~131 GB/s (2 cores).
+- Host CPU: 12 cores = 8 big Cortex-A720 + 4 little Cortex-A520. CPU worker rule: 7 pinned big workers + main on 8th big core; leave little cores free.
+- CPU memory read ceiling measured with a 1 GiB streaming kernel: **~35.9–37.7 GB/s at 8 threads**; (~11–20 GB/s single thread).
+- Current production package: `nemochonk-256k-dflash-verifyb` deployed at `/data/tiiny-ops/nemochonk/nemochonk-256k-dflash`; DFlash checkpoint `...-DFlash2`.
+- Verify profile reference (11 batches, 16 tokens): `_verify_execute` 198.4 ms; `vpre` ~150.2 ms; CPU MoE 20.3 ms; propose 33.7 ms; head 11.2 ms. DFlash ~6.17 tok/s vs plain ~12.6 tok/s.
+
+## CPU expert kernel (verify / prefill)
+
+Kernel format: one int8 expert record = `INT8_EXPERT_RECORD_BYTES = 6,310,912` B.
+Verify batch reads only unique selected experts per MoE prefix; profile per block 26.7–31.7 unique experts.
+
+| Path | Unique experts | Bytes read | Time | Effective BW | Conclusion |
+|---|---:|---:|---:|---:|---|
+| Verify CPU MoE, 4 prefixes | ~116 total | ~732 MB | 20.3 ms | ~36.1 GB/s | At measured CPU memory ceiling; bandwidth-bound |
+| Prefill CPU MoE, 29 tokens, 4 calls | ~148/block | ~4×0.93 GB | 106.4 ms total | ~35 GB/s | Same ceiling |
+| Standalone expert / batched multi-expert | — | — | bit-identical (`torch.equal`, maxdiff 0.0) | — | Keep multi kernel (`nemochonk_experts_multi_forward`, 7 pinned workers + main) |
+
+- The int8 dequant is fused into the matmul; activation requantization is small relative to expert-matrix traffic.
+- Lower-bit CPU weights (e.g. int6/int4) would reduce the byte term almost linearly, but are a later quality/perf trade. Do not pursue until NPU verify/prefill path is fixed.
+
+## vpre bottleneck investigation (monolithic prefix verify graph)
+
+Measured on device with `WeightManager.stats()` and direct `run()+sync()`:
+
+- `vpre` is **one fused kernel launch** (`kernel_launch_count = 1`); `group_wait_ns` delta ≈ wall time **149–154 ms**. Host staging/sync is not the gap.
+- Zeroing `streams` / `linear_mask` only reduced ~5–7 ms → not input/routing-data dependent.
+- Running an 8-block `vpre` HMM with the **full 45 GB weight package** gave **23.45 ms** vs **23.5 ms** with its own small package → package size / TLB / memory occupancy is not the cause.
+- Full dense `vpre` scratch is linear at **57,726,208 B**; the 331 MB scratch belonged to `vpre_sparse`, not the dense graph.
+- Ruled out: output fallback copies (runtime overlap validation rejects overlapping outputs, so direct-output path is used), per-block PipelinedTe lowering (isolated/chunk blocks already use the same cached block kernels and match sums).
+
+### Isolated block probe sum vs prefix graph size
+
+Isolated block timings (S=4, random inputs, cached block kernels):
+- GDP MoE block: **3.72 ms**
+- DSA MoE block: **3.96 ms**
+- GDP attention-only block: **1.61 ms**
+- GDP dense block: **2.27 ms**
+- Standalone MoE, varying experts: **~2.1 ms** (unique10 ~0.65 ms; unique40 ~2.1 ms)
+
+| Graph / chunk | Expected from isolated blocks | Measured | Notes |
+|---|---:|---:|---|
+| Prefix blocks 0–3 | 10.1 ms | **10.2 ms** | matches |
+| Prefix blocks 0–7 | 23.1 ms | **23.5 ms** | matches |
+| Prefix blocks 0–15 | 51.0 ms | **58.9 ms** | +16% over sum |
+| Chunk blocks 8–15 alone | 28.0 ms | **28.4 ms** | these same layers are fast standalone |
+| Full prefix blocks 0–32 | 106.7 ms | **~150–155 ms** | +40–45% over sum |
+
+**Finding:** the slowdown is caused by the monolithic >8-block prefix HMM graph, not layer weights, block math, package layout, or data. Schedules/builds for 8/16/33 blocks share the same unique block code (`kernel_entry` ~4.1 MB; `FlowFrame.values` grows 109 → 241 → 497; only 9 unique block archives). Root internal mechanism (large kernel flow-frame/stack or schedule-scale effect) is not yet isolated, but chunking behavior is already confirmed.
+
+**Actionable next step:** split prefix verify (`vpre`) into ≤8-block chunk graphs chained on device-aliased `streams`, preserving per-block state/cache bindings. Expected `vpre` ~107–110 ms from ~150 ms (~40 ms saved per verify batch). Sparse variants should be checked for the same size effect.
+
+## DFlash / speculative decode progression (reference)
+
+- DFlash2 initial greedy: 3.92 tok/s (proposal host top-k); native `TopK(xh2_vp)` ~2.2 ms vs stable ~56 ms → 4.19 tok/s.
+- CPU multi-expert kernel: verify CPU MoE 45.9 → 20.3 ms/batch; prefill CPU 106.4 ms; plain decode ~12.4–12.6 tok/s.
+- Verify batching + parallel CPU kernel: DFlash 3.92 → 4.19 → 5.11 → 6.17 tok/s; acceptance ~1.545 tok/batch; final stage profile above.
+- Verify graph valid_len 1–4 is static-cost (~170–178 ms); smaller verify bucket requires a separate compiled graph, not just valid_len.
+
+## Rejected / closed experiments
+
+- A16 / SEFP16 activation experiment: did not fix spelling quality, ~30% slower prefill (114.9 vs 150.7 tok/s); reverted.
+- CPU expert dequant/requant reduction: not the bottleneck; CPU path is already at memory ceiling.
+- Monolithic full-graph scratch/package-size explanations: ruled out by measurements above.
+- Trying `llm_opt=True` on prefix verify graph: compiler currently errors on `xh2.kv_cache` fill-length inference for this graph shape; not usable without deeper compiler work.
+
+## Cleanup / disk lessons
+
+- Do not keep superseded local build dirs/packages or probe exports. Low disk previously hit 97% local; remove probe package weights after extracting HMM/ports/small missing-hash supplements.
+- Device package deployment and probe copies use `/data`; keep `/tmp` on device small (tmpfs). Current local free ~359 GB (59% used), device free ~211 GB (75% used) after cleanup.
+- Ledger rule: record experiment, result, and conclusion in this file before running the next sweep; delete temporary packages immediately after measurement.
+
+## Open items after vpre chunking
+
+1. Measure chunked dense `vpre` end-to-end and verify state/cache correctness.
+2. Apply same chunk check to `vpre_sparse` scan buckets (4k/16k/64k).
+3. Re-profile verify/DFlash after `vpre` split; consider verify bucket sizing (2/3/4) and proposal glue.
+4. Return to prefill/decode drift (`GDRBlockTriInverse`/`GDRChunkScan`) and sparse context buckets.
+
+## Pack step diagnosis and speedups
+
+Observed full build pack: `materialize_nemochonk.log` showed llm export alone **7m46–8m11** for 44–45 GB weights, plus **58 s** to rebuild `overflow_int8.bin` (16 GB); vision export only ~8 s for 1.6 GB.
+
+Measured single `vpre_0` graph export (7.8 GB output):
+- Original: **40.6 s**, with 388 resolver calls totaling 14.0 GB returned payloads.
+- Root causes found in `tiiny_export/exporters/common/craft/weights.py`:
+  - `_read_qbin()` did `path.read_bytes()` of the entire qbin then `.copy()` of both mantissa and scale on every resolver call, even when only one field was requested.
+  - `_cache_implementation` hashed the entire resolver source file; any edit (even unrelated comments) invalidated all 174 GB of `.qbin` caches and silently triggered full re-quantization from the checkpoint. `_shared_cache/.../quantized_params/llm` had grown to ~174–191 GB of stale policy caches.
+- Selective `.qbin` reads via `np.fromfile(offset=..., count=...)` per field: **~31–33 s** on the same graph, and no re-quantization when resolver code changes after versioning the cache key + legacy-path fallback.
+- The dominant remaining cost is `ConstantTransformPackage.run()` in HMCC: ~654 transform calls per `vpre_0` graph, ~37 s summed wall time, mostly GIL-bound/limited parallel speedup (jobs 1/4/8: 43.3 / 32.1 / 31.5 s).
+- Added persistent pack transform cache (`common/craft/pack_cache.py`) keyed by package SHA + transform program + attrs + source content identity; cache payload files are content-addressed (`keys/*.idx` → `content/<weight_hash>.bin`) so duplicate transforms across graphs share bytes. On `vpre_0`, second pack hits cache and drops to **6–10 s** with zero resolver calls.
+- Seeding the cache from an existing package (`weights.bin` offsets) takes ~58 s once and stores ~47 GB unique transformed payloads for the full llm package (instead of 195 GB if keyed naively per occurrence).
+- Next pack-speed win: cache/reuse the 16 GB `overflow_int8.bin` asset (58 s every build) and skip expensive hash validation of trusted cache files mid-pack.
+
+### Final pack measurements (after cache + asset cache)
+
+- `vpre_0` 7.8 GB graph: 40.6 s -> **~6–10 s** on cache hit, zero checkpoint/qbin reads.
+- Full bundle llm pack with transform cache: **2m06 s** (was 7m46–8m11), 60 HMMs, 44.18 GB, **0 checkpoint reads** (`prepared 506 quantized weights` in ~7 s).
+- `overflow_int8.bin` 16 GB cached and hardlinked: materialize asset **<0.1 s** (was ~58 s).
+- Expected complete pack (llm 2m06 + vision_encoder ~9 s + cached asset) **~2m15** vs previous **8m52–9m16** (~4×).
+- Remaining time is mostly reading/copying cached physical payloads (93 GB transform occurrences for 47 GB unique content) + output write; no HMCC transform work on cache hits.
+- Disk note: `_shared_cache/.../quantized_params/llm` was pruned from 191 GB to active ~? (freed119.5 GB) after fixing cache-key policy; transform cache stores 47 GB unique content + pointer files. Device transfer/package cleanup still to finish.
+
+## Resolution checkpoint (2026-12-21)
+
+- Dense prefix verify split into 5 chunks (`vpre_0`..`vpre_4`, block bounds 0-7, 8-15, 16-23, 24-31, 32).
+- Device chunk timings on the built `nemochonk-256k-dflash-vprec` package (S=4): `vpre_0` 24.1, `vpre_1` 29.2, `vpre_2` 24.7, `vpre_3` 27.1, `vpre_4` 3.5 ms -> **108.6 ms total prefix** (was ~150 ms); full verify path **156.7 ms** (was ~198 ms). Output tokens unchanged for plain/dflash; hidden max/mean diffs match the prior forced-oracle baseline.
+- DFlash on this package: **7.35 tok/s** vs plain **12.05 tok/s** (same 24 greedy tokens); up from 6.17 tok/s before chunking, still acceptance-limited.
+- Final pack run with transform cache + overflow asset cache: full pack **2m08** (`llm` 2m01 + assets 4.0s + vision 2.8s) vs **8m52–9m16** baseline (~4.2x). `prepared 506 quantized weights` cache check ~7s; `0 checkpoint reads` during llm/vision export.
+- Cache footprint explanation: active qbin cache is unpacked int8 mantissa + fp16 scales (~84.5 GB llm, ~1.7 GB vision); transform content cache is packed physical bytes (~47 GB) plus small key pointers. Stale policy qbin copies were pruned (119.5 GB freed). This is why build cache is larger than deployed 44 GB packed weights.

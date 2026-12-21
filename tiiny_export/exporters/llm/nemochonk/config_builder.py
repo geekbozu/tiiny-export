@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from tiiny_export.exporters.common.component_spec import ArtifactRegistry
-from tiiny_export.exporters.llm.nemochonk.craft.int8_asset import int8_record_samples
-from tiiny_export.exporters.llm.nemochonk.craft.layout import (
+from tiiny_export.exporters.llm.nemochonk.int8_asset import int8_record_samples
+from tiiny_export.exporters.llm.nemochonk.layout import (
     DFLASH_BLOCK_SIZE,
     DFLASH_CTX_LENGTHS,
     DFLASH_TARGET_ARCH_LAYERS,
@@ -17,6 +17,7 @@ from tiiny_export.exporters.llm.nemochonk.craft.layout import (
     MTP_PRIME_SEQUENCE_LENGTH,
     OVERFLOW_MOE_BLOCKS,
     PREFILL_SEQUENCE_LENGTH,
+    PREFIX_VERIFY_CHUNK_KEYS,
     VERIFY_SEQUENCE_LENGTH,
     VISION_LAYERS,
     fused_chunk_map,
@@ -98,6 +99,7 @@ class NemoChonkConfigBuilder:
             "prefill_large_sequence_length": 512,
             "prefill_buckets": [PREFILL_SEQUENCE_LENGTH, 512],
             "verify_sequence_length": VERIFY_SEQUENCE_LENGTH,
+            "verify_prefix_chunks": list(PREFIX_VERIFY_CHUNK_KEYS),
             "mtp_prime_sequence_length": MTP_PRIME_SEQUENCE_LENGTH,
             "embedding_path": self.cfg.embeddings["token_embedding.safetensors"],
             "backend": "craft",
@@ -123,7 +125,7 @@ class NemoChonkConfigBuilder:
         }
 
     def _dflash_config(self) -> dict[str, Any]:
-        from .craft.dflash import DFlashConfig
+        from .dflash_config import DFlashConfig
 
         dcfg = DFlashConfig.from_model_dir(self.dflash_model_dir)
         return {

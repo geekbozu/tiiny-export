@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from tiiny_export.exporters.common.component_spec import BucketSpec, ComponentSpec, CraftBuildGroup
-from tiiny_export.exporters.llm.nemochonk.craft.layout import graph_keys
+from tiiny_export.exporters.llm.nemochonk.layout import graph_keys
 from tiiny_export.exporters.llm.nemochonk.specs import NemoChonkConfig
 
 

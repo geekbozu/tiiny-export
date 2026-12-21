@@ -88,6 +88,12 @@ PREFILL_LARGE_KEYS = tuple(f"{key}_512" for key in PREFILL_GRAPH_KEYS)
 VERIFY_SEQUENCE_LENGTH = 4
 MTP_PRIME_SEQUENCE_LENGTH = 32
 PREFIX_VERIFY_KEY = "vpre"
+PREFIX_VERIFY_CHUNK_SIZE = 8
+PREFIX_VERIFY_CHUNK_SPANS = {
+    f"vpre_{index}": (start, min(PREFIX_VERIFY_CHUNK_SIZE, len(PREFIX_BLOCKS) - start))
+    for index, start in enumerate(range(0, len(PREFIX_BLOCKS), PREFIX_VERIFY_CHUNK_SIZE))
+}
+PREFIX_VERIFY_CHUNK_KEYS = tuple(PREFIX_VERIFY_CHUNK_SPANS)
 TAIL_VERIFY_KEYS = (
     "vt33_pre",
     "vt33_post_34_pre",
@@ -95,7 +101,7 @@ TAIL_VERIFY_KEYS = (
     "vt36_post_37_pre",
     "vt37_post_38_39_head",
 )
-VERIFY_GRAPH_KEYS = (PREFIX_VERIFY_KEY, *TAIL_VERIFY_KEYS)
+VERIFY_GRAPH_KEYS = (*PREFIX_VERIFY_CHUNK_KEYS, *TAIL_VERIFY_KEYS)
 SPARSE_GRAPHS = (
     "cpre_sparse",
     "t02_sparse",
@@ -159,7 +165,7 @@ def graph_keys(*, dflash: bool = False) -> dict[str, list[str]]:
         *TAIL_PREFILL_KEYS,
         *PREFILL_LARGE_KEYS,
         "pt34_post_35_36_pre_sparse",
-        PREFIX_VERIFY_KEY,
+        *PREFIX_VERIFY_CHUNK_KEYS,
         "vpre_sparse",
         *TAIL_VERIFY_KEYS,
         "vt34_post_35_36_pre_sparse",

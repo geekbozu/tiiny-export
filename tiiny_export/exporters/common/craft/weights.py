@@ -167,23 +167,34 @@ def _write_qbin(path: Path, mantissa: np.ndarray, scale: np.ndarray) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _read_qbin(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Read an uncompressed ``.qbin`` quantized-weight cache file into contiguous arrays."""
-    raw = path.read_bytes()
-    if len(raw) < 12 or raw[:8] != _QBIN_MAGIC:
-        raise ValueError(f"corrupt qbin cache file: {path}")
-    header_len = int.from_bytes(raw[8:12], "little")
-    meta = json.loads(raw[12 : 12 + header_len].decode("utf-8"))
+def _read_qbin(path: Path, field: str | None = None):
+    """Read one or both arrays from an uncompressed ``.qbin`` cache file."""
+    with path.open("rb") as stream:
+        prefix = stream.read(12)
+        if len(prefix) < 12 or prefix[:8] != _QBIN_MAGIC:
+            raise ValueError(f"corrupt qbin cache file: {path}")
+        header_len = int.from_bytes(prefix[8:12], "little")
+        meta = json.loads(stream.read(header_len).decode("utf-8"))
     offset = 12 + header_len
     m_end = offset + int(meta["m_bytes"])
     s_end = m_end + int(meta["s_bytes"])
-    if s_end != len(raw):
+    if s_end != path.stat().st_size:
         raise ValueError(f"truncated qbin cache file: {path}")
-    mantissa = np.frombuffer(raw, dtype=np.dtype(meta["m_dtype"]), count=int(np.prod(meta["m_shape"])), offset=offset)
-    mantissa = mantissa.reshape(meta["m_shape"]).copy()
-    scale = np.frombuffer(raw, dtype=np.dtype(meta["s_dtype"]), count=int(np.prod(meta["s_shape"])), offset=m_end)
-    scale = scale.reshape(meta["s_shape"]).copy()
-    return mantissa, scale
+
+    def load(dtype_key: str, shape_key: str, bytes_key: str, start: int) -> np.ndarray:
+        shape = tuple(meta[shape_key])
+        array = np.fromfile(path, dtype=np.dtype(meta[dtype_key]), count=int(np.prod(shape)), offset=start)
+        if array.size != int(np.prod(shape)):
+            raise ValueError(f"truncated qbin cache file: {path}")
+        return array.reshape(shape)
+
+    if field == "mantissa":
+        return load("m_dtype", "m_shape", "m_bytes", offset)
+    if field == "scale":
+        return load("s_dtype", "s_shape", "s_bytes", m_end)
+    if field is not None:
+        raise ValueError(f"unknown qbin field {field!r}")
+    return load("m_dtype", "m_shape", "m_bytes", offset), load("s_dtype", "s_shape", "s_bytes", m_end)
 
 
 class CraftWeightResolver:
@@ -234,8 +245,15 @@ class CraftWeightResolver:
             implementation = hashlib.sha256()
             for module in (parameter_binding, quantization, quantize, ssfp):
                 implementation.update(Path(module.__file__).read_bytes())
-            implementation.update(Path(__file__).read_bytes())
+            # Version the resolver/quantization logic explicitly; hashing this whole
+            # file invalidated every cached weight after unrelated resolver edits.
+            implementation.update(b"weight-resolver-cache-v2")
             self._cache_implementation = implementation.hexdigest()
+            self._legacy_cache_implementations = (
+                "6dc2484a50867372eb124707c548d32da50078f62d10afbe684f67c590a39231",
+            )
+        else:
+            self._legacy_cache_implementations = ()
         self._lock = threading.RLock()
         self._group_locks: dict[tuple, threading.Lock] = {}
         self._fingerprints: dict[tuple, str] = {}
@@ -389,10 +407,11 @@ class CraftWeightResolver:
         self._persist_fingerprint(store_key, result)
         return result
 
-    def _weight_cache_path(self, group: QuantizationWeight) -> Path:
+    def _weight_cache_path(self, group: QuantizationWeight, *, implementation: str | None = None) -> Path:
         binding = group.source.checkpoint_binding
         if binding is None:
             raise ValueError("persistent parameter caching requires an explicit CheckpointBinding")
+        impl = self._cache_implementation if implementation is None else implementation
         identity = (
             binding.fingerprint(self.source_fingerprint),
             group.source.shape,
@@ -401,10 +420,15 @@ class CraftWeightResolver:
             group.kind,
             group.mantissa.shape,
             group.scale.shape,
-            self._cache_implementation,
+            impl,
         )
         digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         return self.cache_dir / f"{digest}.qbin"
+
+    def _weight_cache_paths(self, group: QuantizationWeight) -> tuple[Path, ...]:
+        paths = [self._weight_cache_path(group)]
+        paths.extend(self._weight_cache_path(group, implementation=impl) for impl in self._legacy_cache_implementations)
+        return tuple(paths)
 
     def describe(self, key: str) -> dict:
         """Expose parameter provenance to the package writer without payload reads."""
@@ -415,6 +439,38 @@ class CraftWeightResolver:
         if constant is not None:
             return {"constant": constant.to_manifest()}
         return {"constant_key": key}
+
+    def cache_identity(self, key: str) -> str:
+        """Stable identity of a resolved weight source for pack-time transform caching."""
+        operand = self.quantized.get(key)
+        if operand is not None:
+            group, kind = operand
+            if self.cache_dir is not None and group.source.checkpoint_binding is not None:
+                return f"qbin|{self._weight_cache_path(group).name}|{kind}"
+            binding = group.source.checkpoint_binding
+            source_id = binding.fingerprint(self.source_fingerprint) if binding is not None else group.source.name
+            return f"ssfp|{source_id}|{group.bits}|{group.kind}|{kind}"
+        sefp = self.sefp.get(key)
+        if sefp is not None:
+            group, kind = sefp
+            binding = group.source.checkpoint_binding
+            source_id = binding.fingerprint(self.source_fingerprint) if binding is not None else group.source.name
+            return f"sefp|{source_id}|{group.bits}|{group.kind}|{kind}"
+        weight = self.weights.get(key)
+        if weight is not None:
+            binding = weight.checkpoint_binding
+            source_id = (
+                binding.fingerprint(self.source_fingerprint)
+                if binding is not None
+                else self.source_fingerprint(weight.name)
+            )
+            return f"weight|{weight.shape}|{weight.dtype}|{source_id}"
+        constant = self.constants.get(key)
+        if constant is not None:
+            value = np.ascontiguousarray(constant.build())
+            digest = hashlib.sha256(value.tobytes()).hexdigest()
+            return f"constant|{value.shape}|{value.dtype}|{digest}"
+        return f"key|{key}"
 
     def _load_index(self) -> dict[str, str]:
         index = self.model_dir / "model.safetensors.index.json"
@@ -536,14 +592,15 @@ class CraftWeightResolver:
         from concurrent.futures import ThreadPoolExecutor
 
         def _warm_one(group: QuantizationWeight) -> None:
-            path = self._weight_cache_path(group)
+            paths = self._weight_cache_paths(group)
+            path = paths[0]
             legacy_npz = path.with_suffix(".npz")
-            if path.is_file() or legacy_npz.is_file():
+            if legacy_npz.is_file() or any(candidate.is_file() for candidate in paths):
                 return
             with self._group_lock(("ssfp", (group.source.name, group.bits, group.kind, group.experts))):
                 with path.with_suffix(".lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                    if path.is_file() or legacy_npz.is_file():
+                    if legacy_npz.is_file() or any(candidate.is_file() for candidate in paths):
                         return
                     payload = self._quantize_payload(group)
                     _write_qbin(path, payload[0], payload[1])
@@ -553,26 +610,30 @@ class CraftWeightResolver:
             list(pool.map(_warm_one, groups))
         return len(groups)
 
-    def _payload(self, group: QuantizationWeight) -> tuple[np.ndarray, np.ndarray]:
+    def _payload(self, group: QuantizationWeight, field: str | None = None):
         key = (group.source.name, group.bits, group.kind, group.experts)
         with self._lock:
             payload = self._payloads.get(key)
             if payload is not None:
                 self._payloads.move_to_end(key)
-                return payload
+                return payload if field is None else payload[0 if field == "mantissa" else 1]
         with self._group_lock(("ssfp", key)):
             with self._lock:
                 payload = self._payloads.get(key)
                 if payload is not None:
                     self._payloads.move_to_end(key)
-                    return payload
+                    return payload if field is None else payload[0 if field == "mantissa" else 1]
             if self.cache_dir is not None and group.source.checkpoint_binding is not None:
-                path = self._weight_cache_path(group)
+                paths = self._weight_cache_paths(group)
+                path = paths[0]
                 legacy_npz = path.with_suffix(".npz")
                 with path.with_suffix(".lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                    if path.is_file():
-                        payload = _read_qbin(path)
+                    existing = next((candidate for candidate in paths if candidate.is_file()), None)
+                    if existing is not None:
+                        if field is not None:
+                            return _read_qbin(existing, field)
+                        payload = _read_qbin(existing)
                     elif legacy_npz.is_file():
                         with np.load(legacy_npz, allow_pickle=False) as stored:
                             payload = (stored["mantissa"], stored["scale"])
@@ -587,7 +648,7 @@ class CraftWeightResolver:
                     self._payloads.move_to_end(key)
                     if len(self._payloads) > self._cache_size:
                         self._payloads.popitem(last=False)
-            return payload
+            return payload if field is None else payload[0 if field == "mantissa" else 1]
 
     def _direct_source_name(self, key: str) -> str | None:
         """Return the single checkpoint tensor key when ``key`` has no checkpoint transforms."""
@@ -684,8 +745,7 @@ class CraftWeightResolver:
             sefp = self.sefp.get(key)
             if operand is not None:
                 group, kind = operand
-                mantissa, scale = self._payload(group)
-                value = mantissa if kind == "mantissa" else scale
+                value = self._payload(group, kind)
                 expected_shape = group.mantissa.shape if kind == "mantissa" else group.scale.shape
                 expected_dtype = "int8" if kind == "mantissa" else "float16"
             elif sefp is not None:

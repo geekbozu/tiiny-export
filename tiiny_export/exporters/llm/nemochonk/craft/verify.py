@@ -34,7 +34,7 @@ from tiiny_craft.ops.indexing import GatherElements
 from tiiny_craft.ops.tensor import Slice
 from tiiny_export.exporters.common.craft.graph import GraphBuilder
 
-from .layout import BLOCKS, DFLASH_TAP_BLOCKS, VERIFY_SEQUENCE_LENGTH
+from ..layout import BLOCKS, DFLASH_TAP_BLOCKS, VERIFY_SEQUENCE_LENGTH
 from .model import (
     NemoChonkArgmax,
     NemoChonkAttentionOnlyBlock,
@@ -493,14 +493,16 @@ def build_prefix_verify_graph(
     bits: int = 4,
     context_length: int = 262144,
     sequence_length: int = VERIFY_SEQUENCE_LENGTH,
+    block_start: int = 0,
     block_count: int = 33,
     sparse: bool = False,
     scan_length: int | None = None,
     name: str,
 ):
     s = sequence_length
-    gdp_blocks = tuple(index for index in range(block_count) if BLOCKS[index].attention == "gdp")
-    dsa_blocks = tuple(index for index in range(block_count) if BLOCKS[index].attention == "dsa")
+    indices = tuple(range(block_start, block_start + block_count))
+    gdp_blocks = tuple(index for index in indices if BLOCKS[index].attention == "gdp")
+    dsa_blocks = tuple(index for index in indices if BLOCKS[index].attention == "dsa")
     inputs = _verify_inputs(s=s, context_length=context_length, gdp_blocks=gdp_blocks, dsa_blocks=dsa_blocks)
     builder = GraphBuilder(bits, apply_port_names=True)
     graph = tir.GraphBuilder(inputs)
@@ -511,7 +513,7 @@ def build_prefix_verify_graph(
     out_values = {}
     streams = vals["streams"]
     cache_samples: dict[str, tir.Tensor] = {}
-    for index in range(block_count):
+    for index in indices:
         block = BLOCKS[index]
         bkey = f"b{index:02d}"
         if block.ffn_kind == "moe":

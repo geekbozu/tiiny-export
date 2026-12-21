@@ -27,6 +27,10 @@ class NemoChonkWeightResolver(CraftWeightResolver):
             self._cache_implementation = hashlib.sha256(
                 f"{self._cache_implementation}:{self._CACHE_POLICY}".encode()
             ).hexdigest()
+            self._legacy_cache_implementations = tuple(
+                hashlib.sha256(f"{legacy}:{self._CACHE_POLICY}".encode()).hexdigest()
+                for legacy in self._legacy_cache_implementations
+            )
 
     def _quantize_payload(self, group):
         if group.kind == "experts" and group.bits == 4:
