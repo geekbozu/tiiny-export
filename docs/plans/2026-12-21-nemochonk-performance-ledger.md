@@ -167,3 +167,23 @@ S=3 full package (`verify_sequence_length=3`, `nemochonk-256k-dflash-draft2`) bu
 - **Needle 1.9K** (1897 prompt tokens, fresh process): answer `4815162342` retrieved correctly by both. Plain **10.61 tok/s** (decode 2.83 s); DFlash **6.97 tok/s** (decode 4.30 s), acceptance **1.476** (`{1:14, 2:4, 3:3}`), verify **170.8 ms**, propose 29.7 ms, append 3.6 ms.
 - Needle 1.9K plain vs DFlash **same answer but 11 output tokens differ**, first at generated token 9. Combined with the code-prompt divergence, batched verify numerical drift is confirmed on long reasoning/context; fixing verify-vs-decode parity is now a correctness prerequisite for DFlash use.
 - `_close_prefill_sessions()` before spec init fixed fresh-process plain→DFlash handoff for 512-bucket prefill; a *second* large prefill in the same process still fragments the allocator (`MemoryFragmented`, 1.09 GB free / 188 MB max contiguous). Needs session/large-buffer pooling or allocator defrag before long-running server use.
+
+### DFlash2 README expectations vs measured acceptance
+
+DominicVonk DFlash2 README (`/tmp/nemochonk-dflash2-src/README.md`) reports held-out 4-row greedy acceptance:
+overall 1.897, Python 2.133, TypeScript/SQL 2.010, systems 1.902, prose 1.544; per-position walk hits
+[49.9%, 36.4%, 24.8%, 18.8%, 13.2%, 8.6%, 6.5%].
+
+Our quantized draft (W4 attention/FFN/W8 head):
+- Code prompt S=4: **2.246** (>= Python 2.133); S=3: **2.182**.
+- Math/reasoning prompt: S=4 **1.524**, S=3 **1.667** (~prose 1.544).
+- Needle prose: S=4 **1.455-1.476** (~prose 1.544).
+Draft quantization and selector look correct vs expectations; low prose acceptance is inherent, high code acceptance is expected.
+
+### S=3 (`verify_length=3`, draft2) full-package device validation
+
+- Full build: 92 HMMs, 45.81 GB; pack 4m42 (new S3 blocks/weights cache misses).
+- Math prompt: DFlash **9.72 tok/s** vs plain 11.55; verify **128.7 ms** (S4 ~153.7), propose 32.5 ms, append 2.8 ms, acceptance **1.667** (`{1:9,2:2,3:4}`). Plain/DFlash token parity still fails (first diff token19), same target-verify drift.
+- Code prompt (192 tokens, reasoning+code): DFlash **14.05 tok/s** vs plain 11.95 (**+17.6%**); verify **130.3 ms** (S4 151.6), propose 21.4 ms, append 3.1 ms, acceptance **2.182** (`{1:25,2:22,3:41}`).
+- Code-prompt plain vs DFlash first divergence is **token40: 96715 vs 74346** — identical to S4 DFlash output, confirming draft size is not causing the parity failure; target verify path differs numerically from plain decode.
+- S=2 tradeoff from S=4/S=3 histograms: capping code acceptance at2 would drop 41/88 batch accepts of 3 -> mean 1.716, needing >21% verify savings; S=2 chunk0 is 19% faster than S=3. Math S=2 cap1.40 vs S=3 1.667 (16% drop) ~comparable to 19% latency save. S=3 is the best balanced draft depth, especially for code.
