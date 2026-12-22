@@ -1357,8 +1357,12 @@ class NemoChonkSparseDSAAttention(nn.Module):
 
         query = reshape(self.indexer.wq_b(self.indexer.q_input_norm(hidden)), (s * self.indexer.heads, 128))
         scan_keys = indexer_keys
+        scan_kv_keys = keys
+        scan_kv_values = values
         if self.scan_length < self.context_length:
             scan_keys = Slice(2, 0, self.scan_length)(indexer_keys)
+            scan_kv_keys = Slice(2, 0, self.scan_length)(keys)
+            scan_kv_values = Slice(2, 0, self.scan_length)(values)
         cache_keys = transpose(reshape(scan_keys, (self.scan_length, self.indexer.head_dim)), (1, 0))
         scores = matmul(query, cache_keys)
         scores = relu(scores)
@@ -1378,15 +1382,15 @@ class NemoChonkSparseDSAAttention(nn.Module):
             masks.append(mul(sub(valid, one), mscale))
         score_mask = concat(tuple(masks), 1) if s > 1 else masks[0]
         scores = add(scores, score_mask)
-        selected = TopK(self.top_k, dim=-1, largest=True, sorted=True, algorithm="stable")(scores)[1]
+        selected = TopK(self.top_k, dim=-1, largest=True, sorted=True, algorithm="xh2_vp")(scores)[1]
 
         flat_indices = reshape(selected, (s * self.top_k,))
         selected_key = reshape(
-            self.gather(reshape(keys, (self.context_length, self.head_dim)), flat_indices),
+            self.gather(reshape(scan_kv_keys, (self.scan_length, self.head_dim)), flat_indices),
             (s, 1, self.top_k, self.head_dim),
         )
         selected_value = reshape(
-            self.gather(reshape(values, (self.context_length, self.head_dim)), flat_indices),
+            self.gather(reshape(scan_kv_values, (self.scan_length, self.head_dim)), flat_indices),
             (s, 1, self.top_k, self.head_dim),
         )
         selected_mask_flat = self.mask_gather(score_mask, selected)
