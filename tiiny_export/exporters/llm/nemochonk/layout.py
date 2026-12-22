@@ -86,6 +86,7 @@ TAIL_PREFILL_KEYS = (
 PREFILL_GRAPH_KEYS = (PREFIX_PREFILL_KEY, *TAIL_PREFILL_KEYS)
 PREFILL_LARGE_KEYS = tuple(f"{key}_512" for key in PREFILL_GRAPH_KEYS)
 VERIFY_SEQUENCE_LENGTH = 3
+VERIFY_SEQUENCE_LENGTHS = (2, 3, 4)
 MTP_PRIME_SEQUENCE_LENGTH = 32
 PREFIX_VERIFY_KEY = "vpre"
 PREFIX_VERIFY_CHUNK_SIZE = 8
@@ -102,6 +103,25 @@ TAIL_VERIFY_KEYS = (
     "vt37_post_38_39_head",
 )
 VERIFY_GRAPH_KEYS = (*PREFIX_VERIFY_CHUNK_KEYS, *TAIL_VERIFY_KEYS)
+VERIFY_DEPTH_GRAPH_KEYS = {
+    depth: {
+        key: (key if depth == VERIFY_SEQUENCE_LENGTH else f"{key}_s{depth}")
+        for key in VERIFY_GRAPH_KEYS
+    }
+    for depth in VERIFY_SEQUENCE_LENGTHS
+}
+VERIFY_DENSE_GRAPH_KEYS = tuple(
+    dict.fromkeys(
+        actual
+        for mapping in VERIFY_DEPTH_GRAPH_KEYS.values()
+        for actual in mapping.values()
+    )
+)
+VERIFY_GRAPH_KEY_INFO = {
+    actual: (logical, depth)
+    for depth, mapping in VERIFY_DEPTH_GRAPH_KEYS.items()
+    for logical, actual in mapping.items()
+}
 SPARSE_GRAPHS = (
     "cpre_sparse",
     "t02_sparse",
@@ -165,9 +185,8 @@ def graph_keys(*, dflash: bool = False) -> dict[str, list[str]]:
         *TAIL_PREFILL_KEYS,
         *PREFILL_LARGE_KEYS,
         "pt34_post_35_36_pre_sparse",
-        *PREFIX_VERIFY_CHUNK_KEYS,
+        *VERIFY_DENSE_GRAPH_KEYS,
         "vpre_sparse",
-        *TAIL_VERIFY_KEYS,
         "vt34_post_35_36_pre_sparse",
         *SPARSE_SCAN_KEYS,
         *(DFLASH_KEYS if dflash else ()),

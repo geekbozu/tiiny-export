@@ -7,7 +7,7 @@ import pytest
 from tiiny_craft.weights.registry import BindingRegistry
 from tiiny_export.exporters.llm.nemochonk.craft.full_export import NemoChonkFullCraftPipeline
 from tiiny_export.exporters.llm.nemochonk.craft.specs import build_component_specs
-from tiiny_export.exporters.llm.nemochonk.layout import graph_keys
+from tiiny_export.exporters.llm.nemochonk.layout import VERIFY_DENSE_GRAPH_KEYS, graph_keys
 from tiiny_export.exporters.llm.nemochonk.specs import MODELS
 
 
@@ -42,17 +42,8 @@ def test_full_declarations_cover_text_vision_and_mtp() -> None:
         "pt36_post_37_pre_512",
         "pt37_post_38_39_head_512",
         "pt34_post_35_36_pre_sparse",
-        "vpre_0",
-        "vpre_1",
-        "vpre_2",
-        "vpre_3",
-        "vpre_4",
+        *VERIFY_DENSE_GRAPH_KEYS,
         "vpre_sparse",
-        "vt33_pre",
-        "vt33_post_34_pre",
-        "vt34_post_35_36_pre",
-        "vt36_post_37_pre",
-        "vt37_post_38_39_head",
         "vt34_post_35_36_pre_sparse",
         "cpre_sparse_4k",
         "cpre_sparse_16k",

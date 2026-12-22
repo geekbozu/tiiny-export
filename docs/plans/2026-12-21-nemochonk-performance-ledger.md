@@ -263,3 +263,19 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
 - Fallback trigger now uses first-draft match rate (<=0.5 after 6 batches) so S2 early batches do not falsely trigger fallback on code; equivalent trigger on the static S3 traces (code 4/6 vs needle 2/6).
 - S3 cap-hit evidence for deeper drafts: code histogram `{1:44, 2:32, 3:76}` = 50% of batches hit the 3-token cap; worth testing S4/S6 on repetitive code/doc contexts.
 - S4 build was started briefly then stopped per request to prove S3 first; partial output removed, layout reverted to S3.
+
+### Verify-depth bucket ladder proof (2026-12-21)
+
+- Built `nemochonk-256k-dflash-ladder` with `verify_lengths [2,3,4]` (112 HMMs, 45.81 GB, 4m22; S5 verify compilation aborts HMCC with worker `-6`, S2/S3/S4 compile cleanly).
+- Runtime supports per-depth verify graphs mapped by logical key, one active bucket, state snapshot/restore across bucket switches, and shared cpre/t02 KV caches. State transfer is exact: 1K `codecopy` DFlash produced **521/521 identical tokens** to plain while switching buckets.
+- Switch cost measured ~130-400 ms per bucket switch (close/open HMM sessions + host state snapshot).
+- Initial 2-batch up/down scheduler oscillated 100 times on codecopy (mean acceptance near thresholds), costing ~15 s; result 8.31 tok/s vs 12.51 fixed S3. Ladder scheduler therefore remains **opt-in default off**; needs hysteresis/monotonic promotion or much larger windows before enabling.
+- Per-depth fixed S3 remains best on codecopy; S4 hits 4-token accepts on 38/240 batches but extra ~21 ms verify row costs more than gain.
+
+### CPU MXFP4 lossless overflow path (2026-12-21)
+
+- Implemented native source-MXFP4 CPU kernel (`overflow_mxfp4.c`) and materializer layout: record = w1 packed + w2 packed + w1 E8M0 scales + w2 E8M0 scales = **3,342,336 B** vs int8 6,310,912 B; full 2560-record asset **8.56 GB** vs 16.16 GB. Runtime `int8_experts.format="mxfp4"` selects `liboverflow_mxfp4.so` via `_load_int8_asset`.
+- Kernel exactness vs float32 source-MXFP4 reference (same int8 activation quantization): maxabs **2.4e-7**, meanabs **4.2e-8**. Existing row-quantized int8 CPU asset differs from source reference maxabs **0.0242**, meanabs **0.00216** (~2.1% relative max).
+- Standalone CPU benchmark (64 experts, 1 row each): MXFP4 median **5.41 ms** vs int8 **9.82 ms** = **1.82× faster**; compact bandwidth **39.6 GB/s** (int8 41.1 GB/s) — both at CPU memory ceiling, MXFP4 wins from half bytes.
+- Multi-row (16 experts × 4 rows): MXFP4 fast path **3.93 ms** vs int8 **3.24 ms** (0.82×); n=2/3 tasks fall back to generic slower path. Model-level 1K code test on mxfp4 package: oracle exact (`argmax_equal`, hidden diffs 0.0), but DFlash 12.76 tok/s vs int8 package 13.44; generated 307 tokens (193 reasoning) vs 335, so CPU weight precision changes target behavior; prefill +1s due slower multi-row path. Not production-ready until mixed-row kernel optimized and quality impact evaluated (source-lossless CPU weights vs NPU SSFP4 tier mismatch too).
+- Device/local temp ladder + mxfp4 test packages/probes removed after measurement; production S3 package untouched.

@@ -45,11 +45,10 @@ from tiiny_export.exporters.llm.nemochonk.layout import (
     PREFILL_LARGE_SEQUENCE_LENGTH,
     PREFIX_BLOCKS,
     PREFIX_PREFILL_KEY,
-    PREFIX_VERIFY_CHUNK_KEYS,
     PREFIX_VERIFY_CHUNK_SPANS,
     TAIL_FUSED_KEYS,
     TAIL_PREFILL_KEYS,
-    TAIL_VERIFY_KEYS,
+    VERIFY_GRAPH_KEY_INFO,
     VERIFY_SEQUENCE_LENGTH,
     graph_keys,
     sparse_scan_info,
@@ -265,30 +264,38 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
                 scan_length=scan_length,
                 name=name,
             )
-        elif key in PREFIX_VERIFY_CHUNK_KEYS or base_key == "vpre_sparse":
-            block_start, block_count = PREFIX_VERIFY_CHUNK_SPANS.get(key, (0, len(PREFIX_BLOCKS)))
-            graph = build_prefix_verify_graph(
-                bits=self.bits,
-                context_length=self.context_length,
-                sequence_length=VERIFY_SEQUENCE_LENGTH,
-                block_start=block_start,
-                block_count=block_count,
-                sparse=base_key == "vpre_sparse",
-                scan_length=scan_length,
-                name=name,
-            )
-        elif key in TAIL_VERIFY_KEYS or base_key == "vt34_post_35_36_pre_sparse":
-            verify_key = "vt34_post_35_36_pre" if base_key == "vt34_post_35_36_pre_sparse" else key
-            graph = build_tail_verify_graph(
-                verify_key,
-                bits=self.bits,
-                context_length=self.context_length,
-                resident=self._resident_for_key(verify_key),
-                sequence_length=VERIFY_SEQUENCE_LENGTH,
-                sparse=base_key == "vt34_post_35_36_pre_sparse",
-                scan_length=scan_length,
-                name=name,
-            )
+        elif key in VERIFY_GRAPH_KEY_INFO or base_key in ("vpre_sparse", "vt34_post_35_36_pre_sparse"):
+            if key in VERIFY_GRAPH_KEY_INFO:
+                verify_logical, verify_depth = VERIFY_GRAPH_KEY_INFO[key]
+            else:
+                verify_logical, verify_depth = base_key, VERIFY_SEQUENCE_LENGTH
+            if verify_logical in PREFIX_VERIFY_CHUNK_SPANS or verify_logical == "vpre_sparse":
+                block_start, block_count = PREFIX_VERIFY_CHUNK_SPANS.get(
+                    verify_logical, (0, len(PREFIX_BLOCKS))
+                )
+                graph = build_prefix_verify_graph(
+                    bits=self.bits,
+                    context_length=self.context_length,
+                    sequence_length=verify_depth,
+                    block_start=block_start,
+                    block_count=block_count,
+                    sparse=verify_logical == "vpre_sparse",
+                    scan_length=scan_length,
+                    name=name,
+                )
+            else:
+                sparse_tail = verify_logical == "vt34_post_35_36_pre_sparse"
+                tail_logical = "vt34_post_35_36_pre" if sparse_tail else verify_logical
+                graph = build_tail_verify_graph(
+                    tail_logical,
+                    bits=self.bits,
+                    context_length=self.context_length,
+                    resident=self._resident_for_key(tail_logical),
+                    sequence_length=verify_depth,
+                    sparse=sparse_tail,
+                    scan_length=scan_length,
+                    name=name,
+                )
         else:
             raise ValueError(f"unknown NemoChonk graph key {key!r}")
         return CraftGraphSpec(

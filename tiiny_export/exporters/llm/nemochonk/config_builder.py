@@ -18,7 +18,9 @@ from tiiny_export.exporters.llm.nemochonk.layout import (
     OVERFLOW_MOE_BLOCKS,
     PREFILL_SEQUENCE_LENGTH,
     PREFIX_VERIFY_CHUNK_KEYS,
+    VERIFY_DEPTH_GRAPH_KEYS,
     VERIFY_SEQUENCE_LENGTH,
+    VERIFY_SEQUENCE_LENGTHS,
     VISION_LAYERS,
     fused_chunk_map,
     graph_keys,
@@ -99,6 +101,10 @@ class NemoChonkConfigBuilder:
             "prefill_large_sequence_length": 512,
             "prefill_buckets": [PREFILL_SEQUENCE_LENGTH, 512],
             "verify_sequence_length": VERIFY_SEQUENCE_LENGTH,
+            "verify_lengths": list(VERIFY_SEQUENCE_LENGTHS),
+            "verify_graphs": {
+                str(depth): mapping for depth, mapping in VERIFY_DEPTH_GRAPH_KEYS.items()
+            },
             "verify_prefix_chunks": list(PREFIX_VERIFY_CHUNK_KEYS),
             "mtp_prime_sequence_length": MTP_PRIME_SEQUENCE_LENGTH,
             "embedding_path": self.cfg.embeddings["token_embedding.safetensors"],

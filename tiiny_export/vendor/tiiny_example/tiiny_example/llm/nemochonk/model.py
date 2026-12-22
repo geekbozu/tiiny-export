@@ -75,6 +75,20 @@ class NemoChonkModel(SessionOwner):
         self._overflow_resident = False
         self.llm_graphs = config["llm_graphs"]
         self.verify_prefix_chunks = tuple(str(key) for key in config.get("verify_prefix_chunks", ()))
+        self.verify_base_length = int(self.verify_length)
+        self.verify_lengths = tuple(
+            int(x)
+            for x in config.get(
+                "verify_lengths",
+                (self.verify_base_length,) if self.verify_base_length else (),
+            )
+        )
+        self.max_verify_length = max(self.verify_lengths) if self.verify_lengths else self.verify_length
+        self.verify_graphs = {
+            int(depth): {str(logical): str(actual) for logical, actual in mapping.items()}
+            for depth, mapping in (config.get("verify_graphs") or {}).items()
+        }
+        self._verify_depth = self.verify_base_length
         dflash = config.get("dflash") or {}
         self.dflash_config = dflash if isinstance(dflash, dict) else {}
         self.dflash_available = bool(
@@ -135,6 +149,7 @@ class NemoChonkModel(SessionOwner):
         self._mtp_prime_bound = False
         self._verify_sessions: dict[str, Any] = {}
         self._verify_swaps: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+        self._verify_current_swaps: dict[tuple[str, str], str] = {}
         self._dflash_sessions: dict[str, Any] = {}
         self._dflash_ctx_len = 0
         self._dflash_mask_embedding: np.ndarray | None = None
@@ -246,6 +261,7 @@ class NemoChonkModel(SessionOwner):
             for item in spec["prefixes"]
         }
         record_bytes = int(spec["record_bytes"])
+        overflow_format = str(spec.get("format", "int8"))
         tail_records = max(
             (base + count for first, count, base in prefixes.values() if first > 0),
             default=0,
@@ -275,35 +291,47 @@ class NemoChonkModel(SessionOwner):
                         f"{path}: overflow int8 asset mismatch for {sample['prefix']} record {sample['record']}"
                     )
         override = os.environ.get("NEMOCHONK_OVERFLOW_LIB")
-        if override:
-            lib_path = Path(override)
-            unified_path = lib_path if lib_path.is_file() else None
+        if overflow_format == "mxfp4":
+            if override:
+                lib_path = Path(override)
+            else:
+                lib_path = Path(__file__).with_name("liboverflow_mxfp4.so")
+            if not lib_path.is_file():
+                return None
+            library = ctypes.CDLL(str(lib_path))
+            fn = None
+            bfn = None
+            multi_fn = library.nemochonk_mxfp4_multi_forward
         else:
-            unified_path = Path(__file__).with_name("liboverflow_unified.so")
-            lib_path = unified_path if unified_path.is_file() else Path(__file__).with_name("liboverflow.so")
-        if not lib_path.is_file():
-            return None
-        library = ctypes.CDLL(str(lib_path))
-        fn = library.nemochonk_expert_forward
-        fn.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ]
-        fn.restype = None
-        if unified_path.is_file():
-            batch_library = library
-        else:
-            batch_lib_path = Path(__file__).with_name("liboverflow_batch.so")
-            batch_library = ctypes.CDLL(str(batch_lib_path)) if batch_lib_path.is_file() else library
-        bfn = batch_library.nemochonk_expert_batch_forward
-        bfn.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
-        ]
-        bfn.restype = None
-        multi_fn = getattr(library, "nemochonk_experts_multi_forward", None)
+            if override:
+                lib_path = Path(override)
+                unified_path = lib_path if lib_path.is_file() else None
+            else:
+                unified_path = Path(__file__).with_name("liboverflow_unified.so")
+                lib_path = unified_path if unified_path.is_file() else Path(__file__).with_name("liboverflow.so")
+            if not lib_path.is_file():
+                return None
+            library = ctypes.CDLL(str(lib_path))
+            fn = library.nemochonk_expert_forward
+            fn.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            fn.restype = None
+            if unified_path.is_file():
+                batch_library = library
+            else:
+                batch_lib_path = Path(__file__).with_name("liboverflow_batch.so")
+                batch_library = ctypes.CDLL(str(batch_lib_path)) if batch_lib_path.is_file() else library
+            bfn = batch_library.nemochonk_expert_batch_forward
+            bfn.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+            ]
+            bfn.restype = None
+            multi_fn = getattr(library, "nemochonk_experts_multi_forward", None)
         if multi_fn is not None:
             multi_fn.argtypes = [
                 ctypes.c_int,
@@ -427,10 +455,11 @@ class NemoChonkModel(SessionOwner):
         cache: dict[str, Any],
         *,
         dummy_all_caches: bool = False,
+        graph_key: str | None = None,
     ):
         session = cache.get(key)
         if session is None:
-            info = graph_map[key]
+            info = graph_map[graph_key or key]
             ports_path = self.model_dir / info["ports"]
             dummy_inputs: tuple[str, ...] = ()
             if dummy_all_caches:
@@ -2145,12 +2174,37 @@ class NemoChonkModel(SessionOwner):
             session.close()
         self._verify_sessions = {}
         self._verify_swaps = {}
+        self._verify_current_swaps = {}
+
+    def _verify_ladder_enabled(self) -> bool:
+        return len(self.verify_lengths) > 1 and os.environ.get("NEMOCHONK_DFLASH_DEPTH_LADDER", "0") != "0"
+
+    def _verify_initial_depth(self, *, dflash: bool = False) -> int:
+        lengths = self.verify_lengths or (self.verify_length,)
+        override = os.environ.get("NEMOCHONK_DFLASH_VERIFY_LENGTH")
+        if override:
+            depth = int(override)
+            if depth in lengths:
+                return depth
+        if dflash and self._verify_ladder_enabled():
+            return min(lengths)
+        return self.verify_base_length if self.verify_base_length in lengths else lengths[0]
+
+    def _verify_graph_key(self, key: str) -> str:
+        mapping = self.verify_graphs.get(self._verify_depth)
+        if mapping and key in mapping:
+            return mapping[key]
+        return key
 
     def _verify_session(self, key: str):
         session = self._verify_sessions.get(key)
         if session is None:
             session = self._open(
-                key, self.llm_graphs, self._verify_sessions, dummy_all_caches=True
+                key,
+                self.llm_graphs,
+                self._verify_sessions,
+                dummy_all_caches=True,
+                graph_key=self._verify_graph_key(key),
             )
             self._bind_shared_caches(key, session)
         return session
@@ -2233,6 +2287,7 @@ class NemoChonkModel(SessionOwner):
 
     def _verify_init_swaps(self) -> None:
         self._verify_swaps = {}
+        self._verify_current_swaps = {}
 
         def state_output_names(index: int) -> tuple[str, ...]:
             s = self.verify_length
@@ -2284,12 +2339,54 @@ class NemoChonkModel(SessionOwner):
             # Every swapped session runs in _verify_execute before this swap, so
             # each selected output buffer holds a freshly computed prefix state.
             for input_name, output_names in pairs:
+                selected = output_names[accepted - 1]
                 phys_in = session.port_map.resolve_input(input_name)
-                phys_out = session.port_map.resolve_output(output_names[accepted - 1])
+                phys_out = session.port_map.resolve_output(selected)
                 old = model.get_dev_input(phys_in)
                 new = model.get_dev_output(phys_out)
                 model.set_dev_input(phys_in, new)
                 model.set_dev_output(phys_out, old)
+                self._verify_current_swaps[(key, input_name)] = selected
+
+    def _verify_snapshot_states(self) -> dict[tuple[str, str], np.ndarray]:
+        states: dict[tuple[str, str], np.ndarray] = {}
+        for (key, input_name), output_name in self._verify_current_swaps.items():
+            session = self._verify_sessions.get(key)
+            if session is None:
+                continue
+            model = session.model
+            phys_in = session.port_map.resolve_input(input_name)
+            phys_out = session.port_map.resolve_output(output_name)
+            current = model.get_dev_input(phys_in)
+            other = model.get_dev_output(phys_out)
+            model.set_dev_input(phys_in, other)
+            model.set_dev_output(phys_out, current)
+            try:
+                states[(key, input_name)] = session.output(output_name).detach().cpu().numpy().copy()
+            finally:
+                model.set_dev_input(phys_in, current)
+                model.set_dev_output(phys_out, other)
+        return states
+
+    def _verify_switch_depth(self, depth: int) -> None:
+        depth = int(depth)
+        if depth == self._verify_depth:
+            return
+        if depth not in self.verify_lengths:
+            raise ValueError(f"verify depth {depth} not in {self.verify_lengths}")
+        if getattr(self, "_verify_sparse_active", False):
+            raise RuntimeError("cannot switch verify depth while sparse verify is active")
+        states = self._verify_snapshot_states()
+        self._close_verify_sessions()
+        self._verify_depth = depth
+        self.verify_length = depth
+        for key in self._verify_keys:
+            self._verify_session(key)
+        self._verify_init_swaps()
+        for (key, input_name), array in states.items():
+            session = self._verify_sessions.get(key)
+            if session is not None and session.has_input(input_name):
+                session.set_input(input_name, torch.from_numpy(np.ascontiguousarray(array)))
 
     def _verify_activate_sparse(self, tag: str) -> None:
         if getattr(self, "_verify_sparse_active", False):
@@ -2585,6 +2682,8 @@ class NemoChonkModel(SessionOwner):
         self._close_prefill_sessions()
         self._verify_sparse_active = False
         self._verify_sparse_tag = ""
+        self._verify_depth = self._verify_initial_depth(dflash=dflash_features is not None)
+        self.verify_length = self._verify_depth
         for key in self._verify_keys:
             self._verify_session(key)
         self._verify_init_swaps()
@@ -2692,7 +2791,10 @@ class NemoChonkModel(SessionOwner):
             raise ValueError(f"context length {self.max_context_length} exceeded")
         end = self._spec_dsa_position + s
         if end > self.dsa_dense_limit:
-            self._verify_activate_sparse(self._sparse_scan_tag(end))
+            if s != self.verify_base_length and not getattr(self, "_verify_sparse_active", False):
+                self._verify_switch_depth(self.verify_base_length)
+                s = self.verify_length
+            self._verify_activate_sparse(self._sparse_scan_tag(self._spec_dsa_position + self.verify_length))
         dsa_past = self._spec_dsa_position
         argmax, hidden, features = self._verify_execute(tokens, valid_len, dsa_past)
         accepted = 1
@@ -2934,7 +3036,7 @@ class NemoChonkModel(SessionOwner):
             and repetition_penalty == 1.0
             and self.prefill_available
             and len(ids) >= 4
-            and len(ids) + self.verify_length <= self.dsa_dense_limit
+            and len(ids) + self.max_verify_length <= self.dsa_dense_limit
         )
         use_spec = bool(
             (use_mtp or dflash_mode)
@@ -2943,7 +3045,7 @@ class NemoChonkModel(SessionOwner):
             and repetition_penalty == 1.0
             and self.prefill_available
             and len(token_embeds) >= 4
-            and len(ids) + self.verify_length <= self.dsa_dense_limit
+            and len(ids) + self.max_verify_length <= self.dsa_dense_limit
         )
         if not use_spec:
             dflash_mode = False
@@ -3011,25 +3113,59 @@ class NemoChonkModel(SessionOwner):
                     s - 1,
                 )
                 adapt_depth = os.environ.get("NEMOCHONK_DFLASH_ADAPT_DEPTH", "0") == "1"
+                ladder = bool(dflash_mode and self._verify_ladder_enabled())
+                ladder_hist: list[int] = []
+                ladder_window = int(os.environ.get("NEMOCHONK_DFLASH_LADDER_WINDOW", "2"))
+                ladder_up_gap = float(os.environ.get("NEMOCHONK_DFLASH_LADDER_UP_GAP", "0.5"))
+                ladder_down_gap = float(os.environ.get("NEMOCHONK_DFLASH_LADDER_DOWN_GAP", "1.2"))
                 depth_window = int(os.environ.get("NEMOCHONK_DFLASH_DEPTH_WINDOW", "2"))
                 depth_low = float(os.environ.get("NEMOCHONK_DFLASH_DEPTH_LOW", "1.2"))
                 depth_high = float(os.environ.get("NEMOCHONK_DFLASH_DEPTH_HIGH", "1.5"))
                 current_drafts = min(1, max_drafts) if adapt_depth else max_drafts
                 while len(generated) < max_new_tokens and not stop:
+                    if dflash_mode and not getattr(self, "_verify_sparse_active", False):
+                        if (
+                            self._spec_dsa_position + self.max_verify_length > self.dsa_dense_limit
+                            and self.verify_length != self.verify_base_length
+                        ):
+                            self._verify_switch_depth(self.verify_base_length)
+                            ladder_hist.clear()
+                    if ladder and not self._verify_sparse_active and len(ladder_hist) >= ladder_window:
+                        recent_ladder = ladder_hist[-ladder_window:]
+                        mean_ladder = sum(recent_ladder) / len(recent_ladder)
+                        active_depth = self.verify_length
+                        lengths = sorted(self.verify_lengths)
+                        idx = lengths.index(active_depth)
+                        next_depth = active_depth
+                        if mean_ladder >= active_depth - ladder_up_gap and idx + 1 < len(lengths):
+                            next_depth = lengths[idx + 1]
+                        elif mean_ladder <= active_depth - ladder_down_gap and idx > 0:
+                            next_depth = lengths[idx - 1]
+                        if (
+                            next_depth != active_depth
+                            and self._spec_dsa_position + self.max_verify_length <= self.dsa_dense_limit
+                        ):
+                            self._verify_switch_depth(next_depth)
+                            ladder_hist.clear()
+                    s = self.verify_length
                     position = self.mtp_position
                     if position + s > self.context_length:
                         self._reset_mtp_window()
                         position = 0
                     drafts: list[int] = []
                     if dflash_mode:
-                        if adapt_depth and len(spec_accept_hist) >= depth_window:
-                            recent_accept = spec_accept_hist[-depth_window:]
-                            mean_accept = sum(recent_accept) / len(recent_accept)
-                            if mean_accept >= depth_high:
-                                current_drafts = min(max_drafts, current_drafts + 1)
-                            elif mean_accept <= depth_low:
-                                current_drafts = max(1, current_drafts - 1)
-                        drafts = self._dflash_propose(int(self._spec_pending), current_drafts)
+                        if ladder:
+                            draft_count = max(1, self.verify_length - 1)
+                        else:
+                            if adapt_depth and len(spec_accept_hist) >= depth_window:
+                                recent_accept = spec_accept_hist[-depth_window:]
+                                mean_accept = sum(recent_accept) / len(recent_accept)
+                                if mean_accept >= depth_high:
+                                    current_drafts = min(max_drafts, current_drafts + 1)
+                                elif mean_accept <= depth_low:
+                                    current_drafts = max(1, current_drafts - 1)
+                            draft_count = current_drafts
+                        drafts = self._dflash_propose(int(self._spec_pending), draft_count)
                         dflash_valid = self._spec_dsa_position
                     else:
                         draft_token = int(self._spec_pending)
@@ -3058,6 +3194,8 @@ class NemoChonkModel(SessionOwner):
                     mtp_proposed += len(drafts)
                     mtp_matched += max(0, accepted - 1)
                     spec_accept_hist.append(accepted)
+                    if ladder:
+                        ladder_hist.append(accepted)
                     if dflash_mode:
                         assert verify_features is not None
                         self._dflash_append_context(
