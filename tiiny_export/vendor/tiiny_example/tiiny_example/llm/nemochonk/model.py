@@ -1771,14 +1771,24 @@ class NemoChonkModel(SessionOwner):
             _, evicted = self._prefix_cache.popitem(last=False)
             self._prefix_cache_bytes -= int(evicted.get("bytes", 0))
 
+    def _drop_prefix_entry(self, digest: bytes) -> None:
+        entry = self._prefix_cache.pop(digest, None)
+        if entry is not None:
+            self._prefix_cache_bytes = max(0, self._prefix_cache_bytes - int(entry.get("bytes", 0)))
+
     def _complete_snapshot_entry(self, digest: bytes, entry: dict[str, Any]) -> None:
         future = entry.get("kv_future")
         if future is None:
             return
-        kv = future.result()
         self._pending_snapshots = [
             (pending, d) for pending, d in self._pending_snapshots if pending is not future
         ]
+        try:
+            kv = future.result()
+        except Exception as exc:  # noqa: BLE001 - cache is best effort
+            logger.warning("context snapshot failed: %s", exc)
+            self._drop_prefix_entry(digest)
+            return
         self._attach_snapshot(digest, future, kv)
 
     def _wait_context_snapshots(self) -> None:
@@ -1789,7 +1799,8 @@ class NemoChonkModel(SessionOwner):
                 kv = future.result()
             except Exception as exc:  # noqa: BLE001 - cache is best effort
                 logger.warning("context snapshot failed: %s", exc)
-                kv = {}
+                self._drop_prefix_entry(digest)
+                continue
             self._attach_snapshot(digest, future, kv)
 
     def _snapshot_prefix_kv(self, length: int) -> dict[str, np.ndarray]:
@@ -1836,10 +1847,10 @@ class NemoChonkModel(SessionOwner):
             if entry is not None and int(entry["length"]) == length and (
                 entry.get("kv") or entry.get("kv_future")
             ):
-                self._complete_snapshot_entry(digest, entry)
-                if not entry.get("kv"):
-                    continue
                 self._prefix_cache.move_to_end(digest)
+                self._complete_snapshot_entry(digest, entry)
+                if self._prefix_cache.get(digest) is not entry or not entry.get("kv"):
+                    continue
                 return entry
         return None
 
