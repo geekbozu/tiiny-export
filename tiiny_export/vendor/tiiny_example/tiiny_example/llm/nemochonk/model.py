@@ -829,12 +829,47 @@ class NemoChonkModel(SessionOwner):
     }
 
     @staticmethod
+    def _prefix_mask_split_keys() -> tuple[str, ...]:
+        return tuple(f"ppre_mask_{i}" for i in range(8))
+
+    def _has_prefix_mask_split(self) -> bool:
+        return all(key in self.llm_graphs for key in self._prefix_mask_split_keys())
+
+    def _has_tail_mask_split(self) -> bool:
+        return all(key in self.llm_graphs for key in ("pt34_mask4k_a", "pt34_mask4k_b"))
+
+    @staticmethod
+    def _prefix_mask_dsa_blocks() -> tuple[int, ...]:
+        return tuple(i for i in range(33) if BLOCKS[i][1] == "dsa")
+
+    @staticmethod
     def _prefill_base_key(key: str) -> str:
+        if key.startswith("ppre_mask_"):
+            return "ppre"
+        if key in ("pt34_mask4k_a", "pt34_mask4k_b"):
+            return "pt34_post_35_36_pre"
         for tag in ("_4k", "_16k", "_64k"):
             key = key.removesuffix(tag)
         return key.removesuffix("_sparse").removesuffix("_512")
 
     def _prefill_pairs(self, key: str) -> dict[str, str]:
+        if key == "pt34_mask4k_a":
+            return {"conv_35": "conv_35", "state_35": "save_state_35"}
+        if key == "pt34_mask4k_b":
+            return {}
+        if key.startswith("ppre_mask_"):
+            segment = int(key.rsplit("_", 1)[1])
+            dsa = self._prefix_mask_dsa_blocks()
+            post = dsa[segment - 1] if segment > 0 else None
+            pre = dsa[segment] if segment < len(dsa) else None
+            start = 0 if segment == 0 else post + 1
+            end = pre if pre is not None else 33
+            pairs = {}
+            for i in range(start, end):
+                if BLOCKS[i][1] == "gdp":
+                    pairs[f"conv_{i}"] = f"conv_{i}"
+                    pairs[f"state_{i}"] = f"save_state_{i}"
+            return pairs
         base_key = self._prefill_base_key(key)
         if base_key == "ppre":
             pairs = {}
@@ -1090,6 +1125,47 @@ class NemoChonkModel(SessionOwner):
         chunks.append(remaining)
         return chunks
 
+    def _run_prefix_mask_split(
+        self,
+        inputs: dict[str, torch.Tensor],
+        outputs: tuple[str, ...],
+    ) -> dict[str, torch.Tensor]:
+        del outputs
+        dsa = self._prefix_mask_dsa_blocks()
+        scan_length = 4096
+        streams = inputs["streams"]
+        current_len = inputs["current_len"]
+        linear_mask = inputs["linear_mask"]
+        past_len = inputs["past_len"]
+        query = None
+        mask = None
+        for segment, key in enumerate(self._prefix_mask_split_keys()):
+            stage_inputs: dict[str, torch.Tensor] = {
+                "streams": streams,
+                "current_len": current_len,
+                "linear_mask": linear_mask,
+                "past_len": past_len,
+            }
+            post = dsa[segment - 1] if segment > 0 else None
+            pre = dsa[segment] if segment < len(dsa) else None
+            if post is not None:
+                stage_inputs[f"query_{post}"] = query
+                stage_inputs[f"selection_mask_{post}"] = mask
+            names = ["streams"]
+            if pre is not None:
+                names.extend((f"query_{pre}", f"selected_{pre}"))
+            result = self._run_prefill(key, stage_inputs, tuple(names))
+            streams = result["streams"]
+            if pre is not None:
+                query = result[f"query_{pre}"]
+                selected = result[f"selected_{pre}"].detach().numpy()
+                if selected.ndim == 3:
+                    selected = selected[0]
+                mask_np = np.full((selected.shape[0], scan_length), -65504.0, dtype=np.float16)
+                np.put_along_axis(mask_np, selected.astype(np.int64, copy=False), np.float16(0.0), axis=1)
+                mask = torch.from_numpy(mask_np.reshape(1, 1, selected.shape[0], scan_length))
+        return {"streams": streams}
+
     def _prefill_prefix_chunk(
         self,
         entry: tuple[int, int, bool, str],
@@ -1122,16 +1198,20 @@ class NemoChonkModel(SessionOwner):
             else ("ppre" if dense_chunk else f"ppre_sparse{sparse_tag}")
         )
         ppre_outputs = ("streams", "tap_0", "tap_1", "tap_2", "tap_3") if capture_dflash else ("streams",)
-        ppre_result = self._run_prefill(
-            ppre_key,
-            {
-                "streams": streams,
-                "current_len": current_len,
-                "linear_mask": linear_mask,
-                "past_len": past_len,
-            },
-            ppre_outputs,
-        )
+        ppre_inputs = {
+            "streams": streams,
+            "current_len": current_len,
+            "linear_mask": linear_mask,
+            "past_len": past_len,
+        }
+        if (
+            ppre_key == "ppre_sparse_4k"
+            and not capture_dflash
+            and self._has_prefix_mask_split()
+        ):
+            ppre_result = self._run_prefix_mask_split(ppre_inputs, ppre_outputs)
+        else:
+            ppre_result = self._run_prefill(ppre_key, ppre_inputs, ppre_outputs)
         chunk_taps = (
             [ppre_result[f"tap_{i}"][:, :chunk_len].to(torch.float16) for i in range(4)]
             if capture_dflash
@@ -1239,7 +1319,7 @@ class NemoChonkModel(SessionOwner):
                 if dense_chunk
                 else f"pt34_post_35_36_pre_sparse{sparse_tag}"
             )
-            return {
+            needed = {
                 ppre_key,
                 f"pt33_pre{suffix}",
                 f"pt33_post_34_pre{suffix}",
@@ -1247,6 +1327,14 @@ class NemoChonkModel(SessionOwner):
                 f"pt36_post_37_pre{suffix}",
                 f"pt37_post_38_39_head{suffix}",
             }
+            if ppre_key == "ppre_sparse_4k" and self._has_prefix_mask_split():
+                needed.update(self._prefix_mask_split_keys())
+            if (
+                post3536_key == "pt34_post_35_36_pre_sparse_4k"
+                and self._has_tail_mask_split()
+            ):
+                needed.update(("pt34_mask4k_a", "pt34_mask4k_b"))
+            return needed
 
         prefix_data: dict[int, dict[str, Any]] = {}
         next_prefix = 1
@@ -1332,17 +1420,40 @@ class NemoChonkModel(SessionOwner):
                 if dense_chunk
                 else f"pt34_post_35_36_pre_sparse{sparse_tag}"
             )
-            h_post36 = self._prefill_start(
-                post3536_key,
-                {
-                    "streams": streams_h,
-                    "shared": shared_h,
-                    "latent": latent,
-                    "current_len": current_len,
-                    "linear_mask": linear_mask,
-                    "past_len": past_len,
-                },
-            )
+            tail_inputs = {
+                "streams": streams_h,
+                "shared": shared_h,
+                "latent": latent,
+                "current_len": current_len,
+                "linear_mask": linear_mask,
+                "past_len": past_len,
+            }
+            if (
+                post3536_key == "pt34_post_35_36_pre_sparse_4k"
+                and self._has_tail_mask_split()
+            ):
+                tail_pre = self._run_prefill(
+                    "pt34_mask4k_a", tail_inputs, ("streams", "query_36", "selected_36")
+                )
+                tail_selected = tail_pre["selected_36"].detach().numpy()
+                if tail_selected.ndim == 3:
+                    tail_selected = tail_selected[0]
+                tail_mask = np.full((tail_selected.shape[0], 4096), -65504.0, dtype=np.float16)
+                np.put_along_axis(
+                    tail_mask, tail_selected.astype(np.int64, copy=False), np.float16(0.0), axis=1
+                )
+                h_post36 = self._prefill_start(
+                    "pt34_mask4k_b",
+                    {
+                        "streams": tail_pre["streams"],
+                        "query_36": tail_pre["query_36"],
+                        "selection_mask_36": torch.from_numpy(
+                            tail_mask.reshape(1, 1, tail_selected.shape[0], 4096)
+                        ),
+                    },
+                )
+            else:
+                h_post36 = self._prefill_start(post3536_key, tail_inputs)
             next36 = self._prefill_finish(h_post36, ("latent", "indices", "weights"))
             h_pre = h_post36
             latent = cpu_call(
