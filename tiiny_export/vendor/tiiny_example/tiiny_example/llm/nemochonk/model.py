@@ -1197,7 +1197,11 @@ class NemoChonkModel(SessionOwner):
             left = total - cursor
             dense_left = min(left, max(0, self.dsa_dense_limit - cursor))
             if dense_left > 0:
-                if dense_left >= 192 and "ppre_512" in self.llm_graphs:
+                if (
+                    dense_left >= 192
+                    and "ppre_512" in self.llm_graphs
+                    and total <= self.dsa_dense_limit
+                ):
                     size = min(512, dense_left)
                     plan.append((512, size, True, ""))
                 else:
@@ -1212,11 +1216,47 @@ class NemoChonkModel(SessionOwner):
         for entry in plan:
             starts.append(cursor)
             cursor += entry[1]
+        def close_prefill_key(prefill_key: str) -> None:
+            stale_session = self._prefill_sessions.pop(prefill_key, None)
+            if stale_session is not None:
+                stale_session.close()
+            self._prefill_run_cache.pop(prefill_key, None)
+            self._prefill_started_keys.discard(prefill_key)
+
+        def plan_keys(entry: tuple[int, int, bool, str]) -> set[str]:
+            bucket_len, _, dense_chunk, sparse_tag = entry
+            large_bucket = bucket_len == 512 and dense_chunk
+            suffix = "_512" if large_bucket else ""
+            if large_bucket:
+                ppre_key = "ppre_512"
+            elif dense_chunk:
+                ppre_key = "ppre"
+            else:
+                ppre_key = f"ppre_sparse{sparse_tag}"
+            post3536_key = (
+                f"pt34_post_35_36_pre{suffix}"
+                if dense_chunk
+                else f"pt34_post_35_36_pre_sparse{sparse_tag}"
+            )
+            return {
+                ppre_key,
+                f"pt33_pre{suffix}",
+                f"pt33_post_34_pre{suffix}",
+                post3536_key,
+                f"pt36_post_37_pre{suffix}",
+                f"pt37_post_38_39_head{suffix}",
+            }
+
         prefix_data: dict[int, dict[str, Any]] = {}
         next_prefix = 1
         for chunk_index, (bucket_len, chunk_len, dense_chunk, sparse_tag) in enumerate(plan):
             large_bucket = bucket_len == 512 and dense_chunk
             suffix = "_512" if large_bucket else ""
+            needed_keys: set[str] = set()
+            for entry in plan[chunk_index:]:
+                needed_keys.update(plan_keys(entry))
+            for stale_key in set(self._prefill_sessions) - needed_keys:
+                close_prefill_key(stale_key)
             if chunk_index not in prefix_data:
                 prefix_data[chunk_index] = self._prefill_prefix_chunk(
                     plan[chunk_index], token_embeds, starts[chunk_index], starts[chunk_index], capture_dflash
@@ -1240,7 +1280,11 @@ class NemoChonkModel(SessionOwner):
                 future = executor.submit(
                     self._cpu_moe_weighted_impl, prefix_name, latent_in, indices, weights_in, chunk_len
                 )
-                if next_prefix < len(plan) and next_prefix not in prefix_data:
+                if (
+                    next_prefix < len(plan)
+                    and next_prefix not in prefix_data
+                    and plan_keys(plan[next_prefix]) == plan_keys(plan[chunk_index])
+                ):
                     prefix_data[next_prefix] = self._prefill_prefix_chunk(
                         plan[next_prefix],
                         token_embeds,
@@ -1361,6 +1405,15 @@ class NemoChonkModel(SessionOwner):
                 )
         self.position = total
         self.dsa_position = dsa_past
+        if dsa_past > self.dsa_dense_limit:
+            # Sparse prefill scratch is large enough that keeping it resident
+            # starves the sparse decode graphs on the 47 GiB package pool.
+            for _, prefill_session in self._prefill_sessions.items():
+                prefill_session.close()
+            self._prefill_sessions = {}
+            self._prefill_run_cache = {}
+            self._prefill_aliases = set()
+            self._prefill_started_keys.clear()
         if handoff:
             self._handoff_prefill()
         hidden = torch.cat(hidden_parts, dim=1) if need_all_hidden else hidden_parts[-1][:, -1:]
