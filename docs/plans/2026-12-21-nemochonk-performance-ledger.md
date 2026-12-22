@@ -409,4 +409,5 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Float32 bit-exact vs old kernel on mixed task counts `[1..23]` (94,464 outputs, maxdiff 0.0); no float32/float16 differences.
 - Combined final on device: 2,199 prefill **13.99 s** (CPU tail 6.416 -> 3.579 s; 1.99× vs baseline), tokens exact `[34,1073,2731,1376]`; 3,984 prefill **61.07 s** (3.23× vs baseline), tokens exact `[34,1073]`.
 - Remaining 2.2K budget: dense `ppre_512` ~3.9 s, sparse `ppre_sparse_4k` ~4.2 s (~1.42 s/64-token chunk; gather ~0.76 s/chunk), CPU tail ~3.6 s, host ~2 s. Full-256K scaling still limited by linear TopK/indexer + gather cost per sparse chunk.
+- 981-token code prompt after kernel: prefill **4.612 s** (vs 5.66-5.75 s before; CPU tail reduction), greedy tokens `[34,1073,9420,14852]`.
 - Source + ledger committed/pushed: `ed15756` (sparse TopK/Gather), `ed23714` (SMMLA CPU kernel).
