@@ -394,3 +394,19 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Root cause is repeated KVCache write-back calls on the same cache port inside one tiled block (tiles cannot rely on per-call cache mutation visibility) plus padded tail geometry; even if fixed, pure sparse attention compute dominates (~74 ms/token) and sparse512 with padding is slower than sparse64. A clamped-tail fix would not deliver meaningful speedup.
   - Action: disabled/reverted sparse512 runtime promotion, exporter graph keys, tiled wrapper, and test expectations; restored device package metadata/HMM set and truncated `weights.bin` back to 47,027,430,784 B; new six HMM/ports removed; production 66-graph/34-llm package verified again (1K cache hit0.037 s, 64/64 identical).
   - Cold sparse512 build did complete successfully in 16m44s (72 HMMs, 45.46 GB) with parallel tile device-check; feasible but not worthwhile without a fundamentally faster sparse-attention kernel.
+
+### Sparse TopK/Gather optimization + SMMLA CPU MXFP4 prefill kernel (2026-12-22)
+
+- ASIC probes isolated the dominant sparse-prefill cost:
+  - `TopK(k=2048)` on `[1,64,4096]`: stable **574.2 ms** vs `xh2_vp` **6.0 ms** (95×), identical selected set on random inputs. Scale: `s=1` 0.4K -> 1.0 ms; `s=64` L16K 16.6 ms, L64K 58.8 ms, L256K 226.7 ms.
+  - `TopK(k=10)` on `[1,64,512]`: stable 1.37 ms vs `xh2_vp` 0.22 ms; router left on stable to preserve routing parity.
+  - `Gather(262144x256, 131072 indices)`: **75.8 ms**; sliced input 4096x256: **53.9 ms**. Sparse DSA still uses full gather per head group.
+- Changed `NemoChonkSparseDSAAttention` (`craft/model.py`) to `xh2_vp` TopK and sliced K/V caches to `scan_length` before gather. Clean rebuild: **19m55s**, 66 HMMs, 45.43 GB package structure; 16 sparse HMMs + `weights.bin.json` changed; `weights.bin` grew 688,704 B to 47,028,119,488. Device patched in place (tail from offset 45,220,355,584 = 1.808 GB plus 343 MB HMM/manifest overlay; backup `/data/tiiny-ops/nemochonk/backup-pre-fasttopk`).
+- Baseline before both changes: 2,199-token prompt prefill **27.778 s**, tokens `[34,1073,2731,1376]`; 3,984-token prompt prefill **196.954 s**, tokens `[34,1073]`.
+- After TopK/Gather only: 2,199 prefill **16.335 s** (profile: CPU MXFP4 tail 6.416 s, sparse `ppre_sparse_4k` 4.255 s, dense `ppre_512` 3.815 s), tokens exact `[34,1073,2731,1376]`.
+- CPU MXFP4 kernel rewrite (`overflow_mxfp4.c`, installed as `liboverflow_mxfp4.so`): paired I8MM `SMMLA` multi-row prefill path with up to 16 rows per weight pass (NP1..8 dispatch), while single-row decode tasks retain the original packed `SDOT` path.
+  - Isolated prefill mix (512 tasks / 5,120 assignments): **321.0 ms -> 187.1 ms (1.72×)**; 10 rows/task: **335.0 -> 182.2 ms (1.84×)**; k=1 unchanged 40.5 -> 40.7 ms; k=4 122.0 -> 97.8 ms; k=10 335 -> 182 ms.
+  - Float32 bit-exact vs old kernel on mixed task counts `[1..23]` (94,464 outputs, maxdiff 0.0); no float32/float16 differences.
+- Combined final on device: 2,199 prefill **13.99 s** (CPU tail 6.416 -> 3.579 s; 1.99× vs baseline), tokens exact `[34,1073,2731,1376]`; 3,984 prefill **61.07 s** (3.23× vs baseline), tokens exact `[34,1073]`.
+- Remaining 2.2K budget: dense `ppre_512` ~3.9 s, sparse `ppre_sparse_4k` ~4.2 s (~1.42 s/64-token chunk; gather ~0.76 s/chunk), CPU tail ~3.6 s, host ~2 s. Full-256K scaling still limited by linear TopK/indexer + gather cost per sparse chunk.
+- Source + ledger committed/pushed: `ed15756` (sparse TopK/Gather), `ed23714` (SMMLA CPU kernel).
