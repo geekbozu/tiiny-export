@@ -54,16 +54,6 @@ def test_full_declarations_cover_text_and_vision() -> None:
         "pt34_post_35_36_pre_sparse_4k",
         "pt34_post_35_36_pre_sparse_16k",
         "pt34_post_35_36_pre_sparse_64k",
-        "ppre_mask_0",
-        "ppre_mask_1",
-        "ppre_mask_2",
-        "ppre_mask_3",
-        "ppre_mask_4",
-        "ppre_mask_5",
-        "ppre_mask_6",
-        "ppre_mask_7",
-        "pt34_mask4k_a",
-        "pt34_mask4k_b",
     ]
     assert keys["mtp"] == []
     assert len(keys["vision_encoder"]) == 32

@@ -1323,7 +1323,16 @@ class NemoChonkSparseDSAAttention(nn.Module):
         self.i_cache = KVCache(axis=2, need_align=True, write_back=True)
         self.gather = Gather(dim=0)
         self.mask_gather = GatherElements(dim=-1)
-        self.attention = FlashAttention(num_heads=self.heads, num_kv_heads=1, is_causal=False)
+        # Treat the 16 query heads as the attention sequence axis for batched
+        # prefill: the per-token MQA mask broadcasts across them, and the wider
+        # query tile is bit-identical to the q=1 layout while ~8x faster on XH2.
+        # Keep the original decode layout: the batch-1 kernel rounds differently.
+        self.qseq_layout = self.sequence_length > 1
+        self.attention = FlashAttention(
+            num_heads=1 if self.qseq_layout else self.heads,
+            num_kv_heads=1,
+            is_causal=False,
+        )
         self.set_checkpoint_bindings(
             {
                 "wq.weight": CheckpointBinding(f"{prefix}.wq.weight", absolute=True),
@@ -1332,73 +1341,6 @@ class NemoChonkSparseDSAAttention(nn.Module):
                 "wo.weight": CheckpointBinding(f"{prefix}.wo.weight", absolute=True),
             }
         )
-
-    def forward_pre(
-        self,
-        hidden: Tensor,
-        key_cache: Tensor,
-        value_cache: Tensor,
-        indexer_key_cache: Tensor,
-        past_len: Tensor,
-        current_len: Tensor,
-    ) -> tuple[Tensor, Tensor]:
-        """Compute sparse-indexer TopK and query layout for host mask building."""
-        s = self.sequence_length
-        key = reshape(self.wk(hidden), (1, 1, s, self.head_dim))
-        value = reshape(self.wv(hidden), (1, 1, s, self.head_dim))
-        self.k_cache(key, key_cache, valid_length=past_len, current_length=current_len)
-        self.v_cache(value, value_cache, valid_length=past_len, current_length=current_len)
-        indexer_key = self.indexer.k_norm(self.indexer.wk(hidden))
-        self.i_cache(
-            reshape(indexer_key, (1, 1, s, self.indexer.head_dim)),
-            indexer_key_cache,
-            valid_length=past_len,
-            current_length=current_len,
-        )
-        scan_indexer_keys = indexer_key_cache
-        if self.scan_length < self.context_length:
-            scan_indexer_keys = Slice(2, 0, self.scan_length)(indexer_key_cache)
-        query_flat = self.indexer.wq_b(self.indexer.q_input_norm(hidden))
-        indexer_query = reshape(query_flat, (s * self.indexer.heads, 128))
-        cache_keys = transpose(reshape(scan_indexer_keys, (self.scan_length, self.indexer.head_dim)), (1, 0))
-        scores = matmul(indexer_query, cache_keys)
-        scores = relu(scores)
-        scores = reshape(scores, (s, self.indexer.heads, self.scan_length))
-        weights = reshape(self.indexer.weights_proj(hidden), (s, self.indexer.heads, 1))
-        scores = mul(scores, weights)
-        scores = reshape(reduce_sum(scores, dim=1), (1, s, self.scan_length))
-        scores = mul(scores, self.indexer.weights_scale)
-        positions = reshape(constant(np.arange(self.scan_length, dtype=np.int32)), (1, 1, self.scan_length))
-        one = constant(np.array([1.0], dtype=np.float16).reshape(1, 1, 1))
-        mscale = constant(np.array([65504.0], dtype=np.float16).reshape(1, 1, 1))
-        masks = []
-        for row in range(s):
-            limit = add(reshape(past_len, (1, 1, 1)), constant(np.array([row], dtype=np.int32).reshape(1, 1, 1)))
-            valid = cast(less_equal(positions, limit), "float16")
-            masks.append(mul(sub(valid, one), mscale))
-        score_mask = concat(tuple(masks), 1) if s > 1 else masks[0]
-        scores = add(scores, score_mask)
-        selected = TopK(self.top_k, dim=-1, largest=True, sorted=True, algorithm="xh2_vp")(scores)[1]
-        query = reshape(self.wq(hidden), (s, self.heads, self.head_dim))
-        query = reshape(transpose(query, (1, 0, 2)), (1, self.heads, s, self.head_dim))
-        return query, selected
-
-    def forward_post(
-        self,
-        query: Tensor,
-        selection_mask: Tensor,
-        key_cache: Tensor,
-        value_cache: Tensor,
-    ) -> Tensor:
-        """Dense masked attention over the scanned cache using the host-built mask."""
-        keys = key_cache
-        values = value_cache
-        if self.scan_length < self.context_length:
-            keys = Slice(2, 0, self.scan_length)(key_cache)
-            values = Slice(2, 0, self.scan_length)(value_cache)
-        attended = self.attention(query, keys, values, mask=selection_mask)
-        attended = transpose(attended, (0, 2, 1, 3))
-        return self.wo(reshape(attended, (1, self.sequence_length, self.width)))
 
     def forward(
         self,
@@ -1452,14 +1394,27 @@ class NemoChonkSparseDSAAttention(nn.Module):
         selected = TopK(self.top_k, dim=-1, largest=True, sorted=True, algorithm="xh2_vp")(scores)[1]
 
         flat_indices = reshape(selected, (s * self.top_k,))
-        selected_key = reshape(
-            self.gather(reshape(scan_kv_keys, (self.scan_length, self.head_dim)), flat_indices),
-            (s, 1, self.top_k, self.head_dim),
-        )
-        selected_value = reshape(
-            self.gather(reshape(scan_kv_values, (self.scan_length, self.head_dim)), flat_indices),
-            (s, 1, self.top_k, self.head_dim),
-        )
+        if self.qseq_layout:
+            scan_kv = concat(
+                (
+                    reshape(scan_kv_keys, (self.scan_length, self.head_dim)),
+                    reshape(scan_kv_values, (self.scan_length, self.head_dim)),
+                ),
+                dim=1,
+            )
+            built = reshape(self.gather(scan_kv, flat_indices), (s, 1, self.top_k, 2, self.head_dim))
+            split = transpose(built, (0, 1, 3, 2, 4))
+            selected_key = reshape(Slice(2, 0, 1)(split), (s, 1, self.top_k, self.head_dim))
+            selected_value = reshape(Slice(2, 1, 2)(split), (s, 1, self.top_k, self.head_dim))
+        else:
+            selected_key = reshape(
+                self.gather(reshape(scan_kv_keys, (self.scan_length, self.head_dim)), flat_indices),
+                (s, 1, self.top_k, self.head_dim),
+            )
+            selected_value = reshape(
+                self.gather(reshape(scan_kv_values, (self.scan_length, self.head_dim)), flat_indices),
+                (s, 1, self.top_k, self.head_dim),
+            )
         selected_mask_flat = self.mask_gather(score_mask, selected)
         selected_mask = reshape(selected_mask_flat, (s, 1, 1, self.top_k))
         # Zero invalid selected K/V rows so G32E8 shared exponents cannot leak
@@ -1477,146 +1432,16 @@ class NemoChonkSparseDSAAttention(nn.Module):
         selected_key = mul(selected_key, valid_factor)
         selected_value = mul(selected_value, valid_factor)
         query = reshape(self.wq(hidden), (s, self.heads, 1, self.head_dim))
-        attended = self.attention(query, selected_key, selected_value, mask=selected_mask)
+        if self.qseq_layout:
+            query = transpose(query, (0, 2, 1, 3))
+            attended = self.attention(query, selected_key, selected_value, mask=selected_mask)
+            attended = transpose(attended, (0, 2, 1, 3))
+        else:
+            attended = self.attention(query, selected_key, selected_value, mask=selected_mask)
         output = self.wo(reshape(attended, (1, s, self.width)))
         if self.return_selected:
             return output, selected
         return output, constant(np.zeros((1, 1, 1, 128), dtype=np.float16))
-
-
-class NemoChonkSparseDSAAttentionPre(nn.Module):
-    """Sparse DSA pre-attention projections, indexer TopK and cache updates."""
-
-    def __init__(
-        self,
-        layer_idx: int,
-        *,
-        bits: int = 4,
-        context_length: int = 262144,
-        top_k: int = 2048,
-        sequence_length: int = 1,
-        scan_length: int | None = None,
-        prefix: str | None = None,
-    ) -> None:
-        self.sequence_length = int(sequence_length)
-        self.heads = 16
-        self.head_dim = 256
-        self.width = self.heads * self.head_dim
-        self.context_length = int(context_length)
-        self.top_k = int(top_k)
-        self.scan_length = int(context_length) if scan_length is None else int(scan_length)
-        prefix = prefix or f"layers.{layer_idx}.attention"
-        self.wq = nn.SSFPLinear(3072, self.width, bits=8, bias=False)
-        self.wk = nn.SSFPLinear(3072, self.head_dim, bits=8, bias=False)
-        self.wv = nn.SSFPLinear(3072, self.head_dim, bits=8, bias=False)
-        self.indexer = NemoChonkIndexer(
-            layer_idx, context_length=self.context_length, top_k=self.top_k, prefix=f"{prefix}.indexer"
-        )
-        self.k_cache = KVCache(axis=2, need_align=True, write_back=True)
-        self.v_cache = KVCache(axis=2, need_align=True, write_back=True)
-        self.i_cache = KVCache(axis=2, need_align=True, write_back=True)
-        self.set_checkpoint_bindings(
-            {
-                "wq.weight": CheckpointBinding(f"{prefix}.wq.weight", absolute=True),
-                "wk.weight": CheckpointBinding(f"{prefix}.wk.weight", absolute=True),
-                "wv.weight": CheckpointBinding(f"{prefix}.wv.weight", absolute=True),
-            }
-        )
-
-    def forward(
-        self,
-        hidden: Tensor,
-        key_cache: Tensor,
-        value_cache: Tensor,
-        indexer_key_cache: Tensor,
-        past_len: Tensor,
-        current_len: Tensor,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        s = self.sequence_length
-        key = reshape(self.wk(hidden), (1, 1, s, self.head_dim))
-        value = reshape(self.wv(hidden), (1, 1, s, self.head_dim))
-        keys = self.k_cache(key, key_cache, valid_length=past_len, current_length=current_len)
-        values = self.v_cache(value, value_cache, valid_length=past_len, current_length=current_len)
-        indexer_key = self.indexer.k_norm(self.indexer.wk(hidden))
-        indexer_keys = self.i_cache(
-            reshape(indexer_key, (1, 1, s, self.indexer.head_dim)),
-            indexer_key_cache,
-            valid_length=past_len,
-            current_length=current_len,
-        )
-        scan_indexer_keys = Slice(2, 0, self.scan_length)(indexer_keys)
-        indexer_query = reshape(
-            self.indexer.wq_b(self.indexer.q_input_norm(hidden)), (s * self.indexer.heads, 128)
-        )
-        cache_keys = transpose(reshape(scan_indexer_keys, (self.scan_length, self.indexer.head_dim)), (1, 0))
-        scores = matmul(indexer_query, cache_keys)
-        scores = relu(scores)
-        scores = reshape(scores, (s, self.indexer.heads, self.scan_length))
-        weights = reshape(self.indexer.weights_proj(hidden), (s, self.indexer.heads, 1))
-        scores = mul(scores, weights)
-        scores = reshape(reduce_sum(scores, dim=1), (1, s, self.scan_length))
-        scores = mul(scores, self.indexer.weights_scale)
-        positions = reshape(constant(np.arange(self.scan_length, dtype=np.int32)), (1, 1, self.scan_length))
-        one = constant(np.array([1.0], dtype=np.float16).reshape(1, 1, 1))
-        mscale = constant(np.array([65504.0], dtype=np.float16).reshape(1, 1, 1))
-        masks = []
-        for row in range(s):
-            limit = add(reshape(past_len, (1, 1, 1)), constant(np.array([row], dtype=np.int32).reshape(1, 1, 1)))
-            valid = cast(less_equal(positions, limit), "float16")
-            masks.append(mul(sub(valid, one), mscale))
-        score_mask = concat(tuple(masks), 1) if s > 1 else masks[0]
-        scores = add(scores, score_mask)
-        selected = TopK(self.top_k, dim=-1, largest=True, sorted=True, algorithm="xh2_vp")(scores)[1]
-        query = reshape(self.wq(hidden), (s, self.heads, self.head_dim))
-        query = reshape(transpose(query, (1, 0, 2)), (1, self.heads, s, self.head_dim))
-        # A slice covering the full scan window prevents layout narrowing of
-        # the in-place KVCache input below the writable append positions.
-        key_anchor = Slice(2, 0, self.scan_length)(keys)
-        value_anchor = Slice(2, 0, self.scan_length)(values)
-        return query, selected, key_anchor, value_anchor
-
-
-class NemoChonkSparseDSAAttentionPost(nn.Module):
-    """Sparse DSA masked dense attention and output projection."""
-
-    def __init__(
-        self,
-        layer_idx: int,
-        *,
-        bits: int = 4,
-        context_length: int = 262144,
-        sequence_length: int = 1,
-        scan_length: int | None = None,
-        prefix: str | None = None,
-    ) -> None:
-        self.sequence_length = int(sequence_length)
-        self.heads = 16
-        self.head_dim = 256
-        self.width = self.heads * self.head_dim
-        self.context_length = int(context_length)
-        self.scan_length = int(context_length) if scan_length is None else int(scan_length)
-        prefix = prefix or f"layers.{layer_idx}.attention"
-        self.wo = nn.SSFPLinear(self.width, 3072, bits=8, bias=False)
-        self.attention = FlashAttention(num_heads=self.heads, num_kv_heads=1, is_causal=False)
-        self.set_checkpoint_bindings(
-            {"wo.weight": CheckpointBinding(f"{prefix}.wo.weight", absolute=True)}
-        )
-
-    def forward(
-        self,
-        query: Tensor,
-        selection_mask: Tensor,
-        key_cache: Tensor,
-        value_cache: Tensor,
-    ) -> Tensor:
-        keys = key_cache
-        values = value_cache
-        if self.scan_length < self.context_length:
-            keys = Slice(2, 0, self.scan_length)(key_cache)
-            values = Slice(2, 0, self.scan_length)(value_cache)
-        attended = self.attention(query, keys, values, mask=selection_mask)
-        attended = transpose(attended, (0, 2, 1, 3))
-        return self.wo(reshape(attended, (1, self.sequence_length, self.width)))
 
 
 class NemoChonkSparseDSAAttentionDecode(NemoChonkSparseDSAAttention):

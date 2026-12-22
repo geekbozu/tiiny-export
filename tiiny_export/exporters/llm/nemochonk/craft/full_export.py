@@ -25,9 +25,6 @@ from tiiny_export.exporters.llm.nemochonk.craft.fused import (
 from tiiny_export.exporters.llm.nemochonk.craft.prefill import (
     PREFILL_SEQUENCE_LENGTH,
     build_prefix_prefill_graph,
-    build_prefix_prefill_mask_split_graph,
-    build_tail_mask_post4k_graph,
-    build_tail_mask_pre4k_graph,
     build_tail_prefill_graph,
 )
 from tiiny_export.exporters.llm.nemochonk.craft.weights import NemoChonkWeightResolver
@@ -35,10 +32,8 @@ from tiiny_export.exporters.llm.nemochonk.layout import (
     PREFILL_LARGE_KEYS,
     PREFILL_LARGE_SEQUENCE_LENGTH,
     PREFIX_BLOCKS,
-    PREFIX_MASK_SPLIT_KEYS,
     PREFIX_PREFILL_KEY,
     TAIL_FUSED_KEYS,
-    TAIL_MASK_SPLIT_KEYS,
     TAIL_PREFILL_KEYS,
     graph_keys,
     sparse_scan_info,
@@ -149,17 +144,6 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
             )
         elif key == "b33_pre":
             graph = build_pre33_packed_graph(bits=self.bits, name=name)
-        elif key in TAIL_MASK_SPLIT_KEYS:
-            builder = build_tail_mask_pre4k_graph if key.endswith("_a") else build_tail_mask_post4k_graph
-            graph = builder(bits=self.bits, context_length=self.context_length, name=name)
-        elif key in PREFIX_MASK_SPLIT_KEYS:
-            graph = build_prefix_prefill_mask_split_graph(
-                segment=int(key.rsplit("_", 1)[1]),
-                bits=self.bits,
-                context_length=self.context_length,
-                scan_length=4096,
-                name=name,
-            )
         elif key in (PREFIX_PREFILL_KEY, "ppre_512") or base_key == "ppre_sparse":
             graph = build_prefix_prefill_graph(
                 bits=self.bits,

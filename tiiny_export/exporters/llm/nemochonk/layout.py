@@ -95,10 +95,6 @@ SPARSE_GRAPHS = (
 )
 SPARSE_SCAN_BUCKETS = (("4k", 4096), ("16k", 16384), ("64k", 65536))
 SPARSE_SCAN_KEYS = tuple(f"{key}_{tag}" for key in SPARSE_GRAPHS for tag, _ in SPARSE_SCAN_BUCKETS)
-PREFIX_MASK_SPLIT_KEY = "ppre_mask"
-PREFIX_MASK_SEGMENT_COUNT = 8
-PREFIX_MASK_SPLIT_KEYS = tuple(f"{PREFIX_MASK_SPLIT_KEY}_{i}" for i in range(PREFIX_MASK_SEGMENT_COUNT))
-TAIL_MASK_SPLIT_KEYS = ("pt34_mask4k_a", "pt34_mask4k_b")
 def sparse_scan_info(key: str) -> tuple[str, int | None]:
     for tag, length in SPARSE_SCAN_BUCKETS:
         suffix = f"_{tag}"
@@ -140,8 +136,6 @@ def graph_keys() -> dict[str, list[str]]:
         *PREFILL_LARGE_KEYS,
         "pt34_post_35_36_pre_sparse",
         *SPARSE_SCAN_KEYS,
-        *PREFIX_MASK_SPLIT_KEYS,
-        *TAIL_MASK_SPLIT_KEYS,
     ]
     mtp: list[str] = []
     vision = ["v_patch", *(f"v_b{layer:02d}" for layer in range(VISION_LAYERS)), "v_post"]

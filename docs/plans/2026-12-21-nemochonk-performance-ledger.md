@@ -451,3 +451,17 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   1. Custom fused gather+selected-attention kernel using SM/scratch space (load selected K/V tiles once per query and preserve the exact selected-order KV-tile512 online-softmax arithmetic); requires HMCC/device-kernel work or SDK primitive extension.
   2. Exact split post stage with host-gather + original selected static attention (preserves arithmetic order, expected ~20-30% sparse gain after transfer costs; can be prototyped using existing split graph infrastructure).
 - Using NPU scratch only to replace the CPU mask/branch selection does not fix parity: the difference is the attention reduction order, not mask construction.
+
+### Final exact sparse-prefill solution: wide query-head attention + combined K/V gather (2026-12-22)
+
+- Removed the approximate masked-dense/split-graph experiment from the exporter/runtime source (restored 66-graph exact package).
+- Exact optimizations in `NemoChonkSparseDSAAttention` for batched prefill (`s > 1`):
+  1. **Query heads as attention sequence**: transpose query to `(s, 1, 16, 256)` with `FlashAttention(num_heads=1, num_kv_heads=1)` (mask broadcasts across the 16 query rows). Probe vs original `(s,16,1,256)` layout: **89.19 -> 10.76 ms/layer**, output **bit-identical** (`maxdiff 0.0`). Decode (`s == 1`) intentionally keeps the original layout because the batch-1 kernel rounds differently.
+  2. **Combined K/V gather**: concat scan K/V to `(scan, 512)`, one Gather, reshape `(s,1,topk,2,256)`, transpose `(0,1,3,2,4)`, slice K/V, then the **original** `valid_factor` multiply (kept for exactness). Probe: **118.7 -> 50.9 ms/layer** vs separate gather + old attention, bit-exact.
+- Device production updated in place (`exactfast5`; backups `backup-pre-exactfast*`).
+- Exact validation:
+  - Alternate 2,499-token prompt: greedy tokens `[34,1073,2731,14852]` and last hidden tensor **bit-identical** to old path (`maxdiff 0.0`).
+  - 2,199-token prompt: prefill **11.48 s (~192 tok/s)**, tokens `[34,1073,2731,1376]` exact. (Original 27.78 s / 79 tok/s.)
+  - 3,984-token prompt: prefill **39.14 s (~102 tok/s)**, tokens `[34,1073]` exact. (Original 196.95 s / 20 tok/s; previous exact 60.89 s / 65 tok/s.)
+  - 981-token dense path unchanged: **4.48 s (~219 tok/s)**.
+- Performance file/ledger commits pending; old approximate split graphs/artifacts were removed from source and package remains exact.
