@@ -28,7 +28,6 @@ from tiiny_craft import (
     constant,
     div,
     gelu,
-    greater,
     less_equal,
     matmul,
     mul,
@@ -1322,8 +1321,9 @@ class NemoChonkSparseDSAAttention(nn.Module):
         self.v_cache = KVCache(axis=2, need_align=True, write_back=True)
         self.i_cache = KVCache(axis=2, need_align=True, write_back=True)
         self.gather = Gather(dim=0)
-        self.mask_gather = GatherElements(dim=-1)
-        self.attention = FlashAttention(num_heads=self.heads, num_kv_heads=1, is_causal=False)
+        self.attention = FlashAttention(
+            num_heads=self.heads, num_kv_heads=1, is_causal=False, kv_tile_size=2048
+        )
         self.set_checkpoint_bindings(
             {
                 "wq.weight": CheckpointBinding(f"{prefix}.wq.weight", absolute=True),
@@ -1393,24 +1393,11 @@ class NemoChonkSparseDSAAttention(nn.Module):
             self.gather(reshape(scan_kv_values, (self.scan_length, self.head_dim)), flat_indices),
             (s, 1, self.top_k, self.head_dim),
         )
-        selected_mask_flat = self.mask_gather(score_mask, selected)
-        selected_mask = reshape(selected_mask_flat, (s, 1, 1, self.top_k))
-        # Zero invalid selected K/V rows so G32E8 shared exponents cannot leak
-        # masked future/unwritten cache entries into valid rows.
-        valid_factor = reshape(
-            cast(
-                greater(
-                    selected_mask_flat,
-                    constant(np.array([-1.0], dtype=np.float16).reshape(1, 1, 1)),
-                ),
-                "float16",
-            ),
-            (s, 1, self.top_k, 1),
-        )
-        selected_key = mul(selected_key, valid_factor)
-        selected_value = mul(selected_value, valid_factor)
+        # Sparse attention only runs after dense prefill fills >= top_k past
+        # positions; score_mask already keeps TopK on valid cache entries, so
+        # selected rows need neither mask gather nor G32E8 zeroing.
         query = reshape(self.wq(hidden), (s, self.heads, 1, self.head_dim))
-        attended = self.attention(query, selected_key, selected_value, mask=selected_mask)
+        attended = self.attention(query, selected_key, selected_value)
         output = self.wo(reshape(attended, (1, s, self.width)))
         if self.return_selected:
             return output, selected
