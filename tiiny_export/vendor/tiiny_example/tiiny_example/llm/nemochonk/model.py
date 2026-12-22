@@ -8,7 +8,7 @@ import json
 import os
 import time
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -1144,6 +1144,270 @@ class NemoChonkModel(SessionOwner):
             "bucket_len": bucket_len,
         }
 
+    def _prefill_group_pipeline(
+        self,
+        plan,
+        starts,
+        lo: int,
+        hi: int,
+        token_embeds: list[torch.Tensor],
+        *,
+        greedy: bool,
+        total: int,
+        dsa_base: int,
+        past_base: int,
+        plan_keys=None,
+        close_prefill_key=None,
+    ) -> tuple[list[torch.Tensor], torch.Tensor | None, torch.Tensor | None]:
+        n = hi - lo
+        executor = self._cpu_executor
+        assert executor is not None
+        chunk_lens = [plan[lo + k][1] for k in range(n)]
+        masks = []
+        cur_lens = []
+        past_lens = []
+        suffixes = []
+        post_keys = []
+        for k in range(n):
+            idx = lo + k
+            bucket_len, _, dense_chunk, sparse_tag = plan[idx]
+            clen = chunk_lens[k]
+            suffix = "_512" if (bucket_len == 512 and dense_chunk) else ""
+            suffixes.append(suffix)
+            post_keys.append(
+                f"pt34_post_35_36_pre{suffix}"
+                if dense_chunk
+                else f"pt34_post_35_36_pre_sparse{sparse_tag}"
+            )
+            mask = np.zeros((1, bucket_len), dtype=np.float16)
+            mask[0, :clen] = 1.0
+            masks.append(mask)
+            cur_lens.append(torch.tensor([clen], dtype=torch.int32))
+            past_lens.append(torch.tensor([dsa_base + (starts[idx] - past_base)], dtype=torch.int32))
+
+        ppre_keys = []
+        k33 = []
+        k34 = []
+        k36 = post_keys
+        k37 = []
+        khead = []
+        for k in range(n):
+            idx = lo + k
+            bucket_len, _, dense_chunk, sparse_tag = plan[idx]
+            suffix = suffixes[k]
+            if bucket_len == 512 and dense_chunk:
+                ppre_keys.append("ppre_512")
+            elif dense_chunk:
+                ppre_keys.append("ppre")
+            else:
+                ppre_keys.append(f"ppre_sparse{sparse_tag}")
+            k33.append(f"pt33_pre{suffix}")
+            k34.append(f"pt33_post_34_pre{suffix}")
+            k37.append(f"pt36_post_37_pre{suffix}")
+            khead.append(f"pt37_post_38_39_head{suffix}")
+
+        prefix_data: list[dict[str, Any] | None] = [None] * n
+        s33 = [None] * n
+        sh33 = [None] * n
+        s34 = [None] * n
+        sh34 = [None] * n
+        s36 = [None] * n
+        sh36 = [None] * n
+        s37 = [None] * n
+        sh37 = [None] * n
+        c33 = [None] * n
+        c34 = [None] * n
+        c36 = [None] * n
+        c37 = [None] * n
+        f33 = [None] * n
+        f34 = [None] * n
+        f36 = [None] * n
+        f37 = [None] * n
+        pending: dict[Any, tuple[str, int]] = {}
+        hidden_by_k: dict[int, torch.Tensor] = {}
+        group_logits = None
+        full_logits = None
+        pnext = t33 = t34 = t36 = t37 = thead = 0
+        boundaries = []
+        if plan_keys is not None:
+            prev = plan_keys(plan[lo])
+            for k in range(1, n):
+                cur = plan_keys(plan[lo + k])
+                if cur != prev:
+                    boundaries.append(k)
+                    prev = cur
+        closed_boundary = 0
+
+        def maybe_close(old_key: str, next_keys: list[str], frontier: int):
+            if close_prefill_key is not None and frontier < n and next_keys[frontier] != old_key:
+                close_prefill_key(old_key)
+
+        def submit(stage: str, k: int, prefix_name: str, latent, indices, weights):
+            fut = executor.submit(
+                self._cpu_moe_weighted_impl,
+                prefix_name,
+                latent.clone(),
+                indices.clone(),
+                weights.clone(),
+                chunk_lens[k],
+            )
+            pending[fut] = (stage, k)
+            if stage == "c33":
+                f33[k] = fut
+            elif stage == "c34":
+                f34[k] = fut
+            elif stage == "c36":
+                f36[k] = fut
+            else:
+                f37[k] = fut
+
+        def drain():
+            for fut in [f for f in pending if f.done()]:
+                stage, k = pending.pop(fut)
+                value = fut.result()
+                if stage == "c33":
+                    c33[k] = value
+                    f33[k] = None
+                elif stage == "c34":
+                    c34[k] = value
+                    f34[k] = None
+                elif stage == "c36":
+                    c36[k] = value
+                    f36[k] = None
+                else:
+                    c37[k] = value
+                    f37[k] = None
+
+        while pnext < n or t33 < n or t34 < n or t36 < n or t37 < n or thead < n:
+            drain()
+            if plan_keys is not None and close_prefill_key is not None and boundaries:
+                for boundary in boundaries:
+                    if boundary > closed_boundary and thead >= boundary:
+                        needed_keys = set()
+                        for j in range(boundary, n):
+                            needed_keys.update(plan_keys(plan[lo + j]))
+                        for stale_key in set(self._prefill_sessions) - needed_keys:
+                            close_prefill_key(stale_key)
+                        closed_boundary = boundary
+            if t33 < n and prefix_data[t33] is not None:
+                k = t33
+                idx = lo + k
+                h = self._prefill_start(
+                    k33[k],
+                    {
+                        "streams": prefix_data[k]["streams"],
+                        "current_len": cur_lens[k],
+                        "linear_mask": masks[k],
+                    },
+                )
+                out = self._prefill_finish(h, ("latent", "indices", "weights"))
+                s33[k] = h[1].output("streams").clone()
+                sh33[k] = h[1].output("shared").clone()
+                self._prefill_close(h)
+                prefix_data[k] = None
+                submit("c33", k, BLOCKS[33][4] or "", out["latent"], out["indices"], out["weights"])
+                maybe_close(k33[k], k33, k + 1)
+                t33 += 1
+            elif t34 < n and c33[t34] is not None:
+                k = t34
+                h = self._prefill_start(
+                    k34[k],
+                    {
+                        "streams": s33[k],
+                        "shared": sh33[k],
+                        "latent": c33[k],
+                        "current_len": cur_lens[k],
+                        "linear_mask": masks[k],
+                    },
+                )
+                out = self._prefill_finish(h, ("latent", "indices", "weights"))
+                s34[k] = h[1].output("streams").clone()
+                sh34[k] = h[1].output("shared").clone()
+                self._prefill_close(h)
+                s33[k] = sh33[k] = c33[k] = None
+                submit("c34", k, BLOCKS[34][4] or "", out["latent"], out["indices"], out["weights"])
+                maybe_close(k34[k], k34, k + 1)
+                t34 += 1
+            elif t36 < n and c34[t36] is not None:
+                k = t36
+                h = self._prefill_start(
+                    k36[k],
+                    {
+                        "streams": s34[k],
+                        "shared": sh34[k],
+                        "latent": c34[k],
+                        "current_len": cur_lens[k],
+                        "linear_mask": masks[k],
+                        "past_len": past_lens[k],
+                    },
+                )
+                out = self._prefill_finish(h, ("latent", "indices", "weights"))
+                s36[k] = h[1].output("streams").clone()
+                sh36[k] = h[1].output("shared").clone()
+                self._prefill_close(h)
+                s34[k] = sh34[k] = c34[k] = None
+                submit("c36", k, BLOCKS[36][4] or "", out["latent"], out["indices"], out["weights"])
+                maybe_close(k36[k], k36, k + 1)
+                t36 += 1
+            elif t37 < n and c36[t37] is not None:
+                k = t37
+                h = self._prefill_start(
+                    k37[k],
+                    {
+                        "streams": s36[k],
+                        "shared": sh36[k],
+                        "latent": c36[k],
+                        "current_len": cur_lens[k],
+                        "linear_mask": masks[k],
+                    },
+                )
+                out = self._prefill_finish(h, ("latent", "indices", "weights"))
+                s37[k] = h[1].output("streams").clone()
+                sh37[k] = h[1].output("shared").clone()
+                self._prefill_close(h)
+                s36[k] = sh36[k] = c36[k] = None
+                submit("c37", k, BLOCKS[37][4] or "", out["latent"], out["indices"], out["weights"])
+                maybe_close(k37[k], k37, k + 1)
+                t37 += 1
+            elif thead < n and c37[thead] is not None:
+                k = thead
+                idx = lo + k
+                last_chunk = starts[idx] + chunk_lens[k] == total
+                final_requested = ("argmax", "logits", "hidden") if (last_chunk and greedy) else ("logits", "hidden")
+                h = self._prefill_start(
+                    khead[k],
+                    {
+                        "streams": s37[k],
+                        "shared": sh37[k],
+                        "latent": c37[k],
+                        "current_len": cur_lens[k],
+                        "linear_mask": masks[k],
+                    },
+                )
+                final = self._prefill_finish(h, final_requested)
+                self._prefill_close(h)
+                s37[k] = sh37[k] = c37[k] = None
+                hidden_by_k[k] = final["hidden"][:, : chunk_lens[k]].clone()
+                if last_chunk:
+                    full_logits = final["logits"]
+                    group_logits = final["argmax"] if "argmax" in final else final["logits"]
+                maybe_close(khead[k], khead, k + 1)
+                thead += 1
+            elif pnext < n:
+                k = pnext
+                idx = lo + k
+                prefix_data[k] = self._prefill_prefix_chunk(
+                    plan[idx], token_embeds, starts[idx], starts[idx], False
+                )
+                prefix_data[k]["streams"] = prefix_data[k]["streams"].clone()
+                maybe_close(ppre_keys[k], ppre_keys, k + 1)
+                pnext += 1
+            elif pending:
+                wait(list(pending), return_when=FIRST_COMPLETED)
+            else:
+                break
+        return [hidden_by_k[k] for k in range(n)], group_logits, full_logits
+
     def _prefill_prompt(
         self,
         token_embeds: list[torch.Tensor],
@@ -1250,7 +1514,51 @@ class NemoChonkModel(SessionOwner):
 
         prefix_data: dict[int, dict[str, Any]] = {}
         next_prefix = 1
-        for chunk_index, (bucket_len, chunk_len, dense_chunk, sparse_tag) in enumerate(plan):
+        plan_iter = plan
+        if (
+            self._cpu_executor is not None
+            and not capture_dflash
+            and os.environ.get("NEMOCHONK_PREFILL_TAIL_PIPELINE", "1") != "0"
+        ):
+            past_base = past
+            dsa_base = dsa_past
+            needed_keys: set[str] = set()
+            for entry in plan:
+                needed_keys.update(plan_keys(entry))
+            for stale_key in set(self._prefill_sessions) - needed_keys:
+                close_prefill_key(stale_key)
+            hidden_g, logits_g, cache_logits = self._prefill_group_pipeline(
+                plan,
+                starts,
+                0,
+                len(plan),
+                token_embeds,
+                greedy=greedy,
+                total=total,
+                dsa_base=dsa_base,
+                past_base=past_base,
+                plan_keys=plan_keys,
+                close_prefill_key=close_prefill_key,
+            )
+            hidden_parts.extend(hidden_g)
+            past = total
+            dsa_past = dsa_base + (total - past_base)
+            logits = logits_g
+            if token_ids is not None:
+                self._prefix_cache_store(
+                    token_ids,
+                    past,
+                    dsa_past,
+                    hidden_parts,
+                    cache_logits,
+                    salt=cache_salt,
+                    kv=None,
+                    kv_future=(
+                        self._submit_kv_snapshot(past) if not self._disable_prefix_cache else None
+                    ),
+                )
+            plan_iter = []
+        for chunk_index, (bucket_len, chunk_len, dense_chunk, sparse_tag) in enumerate(plan_iter):
             large_bucket = bucket_len == 512 and dense_chunk
             suffix = "_512" if large_bucket else ""
             needed_keys: set[str] = set()

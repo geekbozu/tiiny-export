@@ -465,3 +465,20 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - 3,984-token prompt: prefill **39.14 s (~102 tok/s)**, tokens `[34,1073]` exact. (Original 196.95 s / 20 tok/s; previous exact 60.89 s / 65 tok/s.)
   - 981-token dense path unchanged: **4.48 s (~219 tok/s)**.
 - Performance file/ledger commits pending; old approximate split graphs/artifacts were removed from source and package remains exact.
+
+### Exact layer-pipelined prefill: overlap tail CPU experts with NPU prefix/tail stages (2026-12-22)
+
+- Profiled the exact `exactfast5` 3,984-token run: NPU graph time 31.0 s and CPU MXFP4 tail 6.97 s, but only the block-33 CPU call overlapped the next prefix (`prefill` 39.14 s). The remaining tail CPU calls (blocks 34/36/37 per chunk, ~5.2 s) ran serially between NPU tail graphs.
+- Added an exact chunk-layer event pipeline in the runtime prefill (`model.py`, env `NEMOCHONK_PREFILL_TAIL_PIPELINE=1`):
+  - Per-layer NPU frontiers (`T33`, `T34`, `T36`, `T37`, `head`) execute as soon as their inputs/CPU results are ready, while the single-worker CPU executor runs the block 33/34/36/37 routed-expert tails asynchronously.
+  - Independent future prefix chunks (`ppre`/`ppre_sparse`) are used as NPU filler whenever tail stages are waiting on CPU; exact per-chunk token order and all arithmetic are unchanged.
+  - Stored intermediate tensors are cloned across asynchronous stage boundaries so persistent session output buffers cannot alias.
+  - Per-stage prefill sessions are closed as frontiers cross dense/sparse plan keys to free NPU scratch before opening the next bucket's graphs (prevents `DeviceMemoryExhausted` from retaining dense `_512` tail sessions while sparse prefix sessions allocate).
+  - CPU results preserve the exact original per-chunk calls (`valid_len=chunk_len`); no numerics or precision changes.
+- Exact results on device:
+  - 3,984-token prompt: prefill **39.11 -> 35.37 s** (profile trace 35.0 s, ~113 tok/s), greedy token `[34]` exact; NPU sum 31.03 s, CPU 7.15 s, overlap ~4.0-4.8 s.
+  - 2,199-token prompt: prefill **11.48 -> 9.243 s (~238 tok/s)**, tokens `[34,1073,2731,1376]` exact.
+  - 981-token code prompt: prefill **4.48 -> 4.006 s (~245 tok/s)**, tokens `[34,1073,9420,14852]` exact.
+  - Alternate 2,499-token prompt: tokens `[34,1073,2731,14852]` exact and last hidden tensor bit-identical to old path (`maxdiff 0.0`).
+  - Context cache store/hit rechecked on a 435-token prompt: first prefill 2.65 s, cache-hit prefill 0.041 s, generated tokens identical (`[34,1073,9420,14852]`); fixed cache snapshot to store full logits (not argmax) from the last head.
+- A further scattered-selection experiment for reference: batching sparse prefill chunks to sequence128 improves one-block MoE per-64-token cost **21.67 -> 14.39 ms (1.51×)** and proves per-batch arithmetic is not exact (routed MoE output differs on one row, maxdiff 0.002197; GDP attention/router/shared exact). Rejected for the exact path: exact weight reuse across chunks would require a custom MoE kernel preserving per-chunk tile arithmetic. Forcing single-row CPU tasks through SMMLA was also slower (44.16 vs 39.07 ms per 64-token sparse call) and rejected.
