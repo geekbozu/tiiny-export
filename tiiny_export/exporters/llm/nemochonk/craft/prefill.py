@@ -1117,8 +1117,8 @@ def build_prefix_prefill_mask_split_graph(
         )
         outputs[f"query_{pre_index}"] = tir.TensorSpec((1, 16, s, 256))
         outputs[f"selected_{pre_index}"] = tir.TensorSpec((1, s, top_k), "int32")
-        outputs[f"key_anchor_{pre_index}"] = tir.TensorSpec((1, 1, 1, 256))
-        outputs[f"value_anchor_{pre_index}"] = tir.TensorSpec((1, 1, 1, 256))
+        outputs[f"key_anchor_{pre_index}"] = tir.TensorSpec((1, 1, scan_length, 256))
+        outputs[f"value_anchor_{pre_index}"] = tir.TensorSpec((1, 1, scan_length, 256))
         out_values[f"query_{pre_index}"] = query
         out_values[f"selected_{pre_index}"] = selected
         out_values[f"key_anchor_{pre_index}"] = key_anchor
@@ -1206,8 +1206,8 @@ def build_tail_mask_pre4k_graph(
         "save_state_35": tir.TensorSpec((1, 24, 128, 64)),
         "query_36": tir.TensorSpec((1, 16, s, 256)),
         "selected_36": tir.TensorSpec((1, s, top_k), "int32"),
-        "key_anchor_36": tir.TensorSpec((1, 1, 1, 256)),
-        "value_anchor_36": tir.TensorSpec((1, 1, 1, 256)),
+        "key_anchor_36": tir.TensorSpec((1, 1, scan_length, 256)),
+        "value_anchor_36": tir.TensorSpec((1, 1, scan_length, 256)),
     }
     out_values = {
         "streams": streams,

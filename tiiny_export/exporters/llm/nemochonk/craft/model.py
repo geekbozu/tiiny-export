@@ -1569,8 +1569,10 @@ class NemoChonkSparseDSAAttentionPre(nn.Module):
         selected = TopK(self.top_k, dim=-1, largest=True, sorted=True, algorithm="xh2_vp")(scores)[1]
         query = reshape(self.wq(hidden), (s, self.heads, self.head_dim))
         query = reshape(transpose(query, (1, 0, 2)), (1, self.heads, s, self.head_dim))
-        key_anchor = Slice(2, 0, 1)(keys)
-        value_anchor = Slice(2, 0, 1)(values)
+        # A slice covering the full scan window prevents layout narrowing of
+        # the in-place KVCache input below the writable append positions.
+        key_anchor = Slice(2, 0, self.scan_length)(keys)
+        value_anchor = Slice(2, 0, self.scan_length)(values)
         return query, selected, key_anchor, value_anchor
 
 
