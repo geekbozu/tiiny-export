@@ -306,3 +306,10 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - verify shape s=3: **1.67 ms** median (min1.43)
   - prefill shape s=512: **7.21 ms** median (min6.92)
 - Upper bound of shared-FFN overlap (Option A) is therefore ~1.7 ms/verify batch and ~1.4 ms/decode token; splitting tail pre graphs adds 4 NPU launches/aliases across decode/verify/prefill/sparse, likely offsetting 0.5-1 ms. Net expected <1-1.5 ms/batch. Not worth the graph/runtime split by itself; prefer packing tail ports (Option C) during next rebuild or moving to prefill/vision.
+
+### CPU memory/ISA audit + verify CPU scheduler guard (2026-12-21)
+
+- CPU: 8× Cortex-A720 (max2.6GHz) + 4× Cortex-A520, 32GB RAM; ISA flags include SVE/SVE2, svei8mm, i8mm, bf16, dotprod. Streaming-read benchmark (2GB buffer): 8 big cores **39.8 GB/s**, all 12 cores **39.5 GB/s**, THP madvise degraded to 32.4 GB/s. MXFP4 kernel reaches **39.6 GB/s** compact on 64 experts; int8 kernel 41 GB/s. The ~36–40 GB/s ceiling is the SoC/memory-controller limit, not missing ISA ops or core count. Building with `-march=armv9-a+sve2+i8mm+bf16` gave identical timings (n1 5.46ms, n4 4.17ms) -> verify kernel is memory-bound, no ISA gain. n4/prefill path is compute-bound (~13GB/s compact) and could only benefit from a larger i8mm/SVE kernel rewrite.
+- Verify task distribution: 30 assignments collapse to ~21.8 unique experts, with ~3.7 n2 and ~2.2 n3 tasks per call; MX n2/n3 generic paths were slower per row than n1. For MXFP4 small batches (`selected.size<=32`) runtime now dispatches one assignment per task (sorted row/expert for accumulation parity), running the n1 fast path. Verify CPU MoE **3.33 → 2.92 ms/call** (~1.6 ms/verify batch saved); oracle parity exact (`argmax_equal True`, hidden diffs 0.0).
+- Full 1K code after fix: plain **11.87 tok/s**, DFlash **13.80 tok/s (+16.3%)**, 307 tokens/193 reasoning, exact token parity, 144 batches acceptance2.13.
+- Shared-FFN split probe per layer: tail shared experts ~0.36 ms decode / ~0.42 ms verify per block (1.43/1.67 ms across all4).

@@ -1552,6 +1552,37 @@ class NemoChonkModel(SessionOwner):
         valid_len: int,
         int8: dict,
     ) -> torch.Tensor:
+        if int8.get("fn") is None and selected.size <= 32:
+            # Small verify batches: one assignment per task runs the n=1 fast
+            # path and balances better across cores than n=2/3 expert groups.
+            order = np.lexsort((selected, row_ids))
+            acc = np.zeros((valid_len, 768), dtype=np.float32)
+            if selected.size:
+                recs = np.array(
+                    [self._int8_record(prefix, int(expert)) for expert in selected[order]],
+                    dtype=np.uint64,
+                )
+                offsets = np.arange(selected.size + 1, dtype=np.int32)
+                mweights = np.ones(selected.size, dtype=np.float32)
+                outbuf = np.empty((selected.size, 768), dtype=np.float32)
+                latent_f32 = np.ascontiguousarray(latent_np[0, :valid_len], dtype=np.float32)
+                row_group = row_ids[order].astype(np.int32, copy=False)
+                weight_group = weight_values[order].astype(np.float32, copy=False)
+                int8["multi_fn"](
+                    selected.size,
+                    recs.ctypes.data,
+                    row_group.ctypes.data,
+                    offsets.ctypes.data,
+                    mweights.ctypes.data,
+                    latent_f32.ctypes.data,
+                    outbuf.ctypes.data,
+                )
+                for slot in range(selected.size):
+                    acc[row_group[slot]] += outbuf[slot] * weight_group[slot]
+            out = np.zeros((1, latent_np.shape[1], 768), dtype=np.float16)
+            np.clip(acc, -65504.0, 65504.0, out=acc)
+            np.copyto(out[0, :valid_len], acc, casting="unsafe")
+            return torch.from_numpy(out)
         order = np.argsort(selected, kind="stable")
         sorted_ids = selected[order]
         bounds = np.flatnonzero(np.r_[True, sorted_ids[1:] != sorted_ids[:-1], True])
