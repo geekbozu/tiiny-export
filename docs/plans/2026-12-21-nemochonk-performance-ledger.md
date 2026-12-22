@@ -298,3 +298,11 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Shared `current_len`/`linear_mask`/`past_len` device aliases + removing `_vout` clones cut host overhead; CPU MoE serial remains ~13 ms; host ~4-5 ms.
   - Budget under fixed SSFP8 non-experts + 256K: S3 verify bytes ~6.94 GB; at 70-75 GB/s floor ~93-99 ms + CPU + draft ~19-24 ms -> theoretical ~17-18 tok/s; 20 needs non-expert bytes/draft reduction.
 - Device production package updated in place with MXFP4 asset/config + runtime; rollback backup in `/data/tiiny-ops/nemochonk/backup-dflash-opt` (old int8 config/manifest/dblock/weight tail). Tests 23 pass.
+
+### Option A shared-FFN split probe (2026-12-21)
+
+- Built standalone Craft probes chaining the 4 tail shared experts (layers 59/61/64/66, SSFP8 W1/W2):
+  - decode shape s=1: **1.43 ms** median (min1.41)
+  - verify shape s=3: **1.67 ms** median (min1.43)
+  - prefill shape s=512: **7.21 ms** median (min6.92)
+- Upper bound of shared-FFN overlap (Option A) is therefore ~1.7 ms/verify batch and ~1.4 ms/decode token; splitting tail pre graphs adds 4 NPU launches/aliases across decode/verify/prefill/sparse, likely offsetting 0.5-1 ms. Net expected <1-1.5 ms/batch. Not worth the graph/runtime split by itself; prefer packing tail ports (Option C) during next rebuild or moving to prefill/vision.
