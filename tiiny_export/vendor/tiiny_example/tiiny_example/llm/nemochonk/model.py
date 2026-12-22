@@ -56,7 +56,7 @@ class NemoChonkModel(SessionOwner):
         self.dsa_top_k = int(config.get("dsa_top_k", 2048))
         self.dsa_dense_limit = int(config.get("dsa_dense_limit", self.dsa_top_k))
         self.dsa_scan_buckets = tuple(int(x) for x in config.get("dsa_scan_buckets", (4096, 16384, 65536)))
-        self._disable_prefix_cache = True
+        self._disable_prefix_cache = os.environ.get("NEMOCHONK_CONTEXT_CACHE", "1") == "0"
         self.mtp_prime_length = int(config.get("mtp_prime_sequence_length", 0))
         self.resident = int(config.get("expert_resident", 64))
         self.resident_by_prefix: dict[str, int] = {}
@@ -142,7 +142,15 @@ class NemoChonkModel(SessionOwner):
         self._prefill_probe: np.ndarray | None = None
         self._prefix_cache: OrderedDict[bytes, dict[str, Any]] = OrderedDict()
         self._prefix_cache_bytes = 0
-        self._prefix_cache_limit = 512 * 1024 * 1024
+        self._prefix_cache_limit = max(
+            64 * 1024 * 1024,
+            int(float(os.environ.get("NEMOCHONK_CONTEXT_CACHE_GB", "8.0")) * (1 << 30)),
+        )
+        self._image_cache: OrderedDict[bytes, torch.Tensor] = OrderedDict()
+        self._image_cache_bytes = 0
+        self._image_cache_limit = int(
+            float(os.environ.get("NEMOCHONK_IMAGE_CACHE_MB", "256")) * (1 << 20)
+        )
         self._prefill_dsa_active = self.context_length
         self._prefill_dirty = False
         self._zero_buffers: dict[tuple, np.ndarray] = {}
@@ -415,12 +423,12 @@ class NemoChonkModel(SessionOwner):
             pass
         return package
 
-    def _uninstall_llm_weights(self) -> None:
-        if not self._llm_weights_installed:
-            return
+    def _close_llm_sessions(self) -> None:
         for session in list(self._session_cache.values()) + list(self._mtp_sessions.values()):
             session.close()
         for session in list(self._prefill_sessions.values()) + list(self._verify_sessions.values()):
+            session.close()
+        for session in list(self._dflash_sessions.values()):
             session.close()
         self._session_cache = {}
         self._run_cache = {}
@@ -429,19 +437,24 @@ class NemoChonkModel(SessionOwner):
         self._cache_owners = set()
         self._sparse_decode_ready = set()
         self._sparse_decode_key = {}
-        self._prefill_started_keys: set[str] = set()
+        self._prefill_started_keys = set()
         self._mtp_sessions = {}
         self._mtp_prime_bound = False
         self._verify_sessions = {}
         self._verify_swaps = {}
+        self._dflash_sessions = {}
         self._prefill_sessions = {}
         self._prefill_run_cache = {}
         self._prefill_aliases = set()
         self._prefill_saved = {}
-        self._prefill_started_keys.clear()
+        self._prefill_dirty = False
+
+    def _uninstall_llm_weights(self) -> None:
+        if not self._llm_weights_installed:
+            return
+        self._close_llm_sessions()
         self._prefix_cache = OrderedDict()
         self._prefix_cache_bytes = 0
-        self._prefill_dirty = False
         if self._llm_weight_package is not None:
             self._llm_weight_package.uninstall(self.weight_manager)
             self._llm_weight_package.close()
@@ -450,6 +463,8 @@ class NemoChonkModel(SessionOwner):
 
     def _ensure_llm_weights(self) -> None:
         if self._llm_weights_installed:
+            if self._vision_weights_installed:
+                self._uninstall_vision_weights()
             return
         self._uninstall_vision_weights()
         self._llm_weight_package = self._install_weight_component("llm")
@@ -466,16 +481,39 @@ class NemoChonkModel(SessionOwner):
             session.close()
         self._vision_cache = {}
         if self._vision_weight_package is not None:
-            self._vision_weight_package.uninstall(self.weight_manager)
+            owned = getattr(self, "_vision_owned_hashes", None)
+            if owned is None:
+                self._vision_weight_package.uninstall(self.weight_manager)
+            elif owned:
+                self._vision_weight_package.uninstall(self.weight_manager, owned)
             self._vision_weight_package.close()
         self._vision_weight_package = None
+        self._vision_owned_hashes = None
         self._vision_weights_installed = False
 
     def _ensure_vision_weights(self) -> None:
         if self._vision_weights_installed:
             return
-        self._uninstall_llm_weights()
-        self._vision_weight_package = self._install_weight_component("vision_encoder")
+        if self._llm_weights_installed and self._llm_weight_package is not None:
+            # LLM weights fit alongside the 1.6 GiB vision package once decode
+            # KV/scratch sessions are closed; avoid reloading 44 GiB per image.
+            # Only install hashes unique to vision; shared hashes already exist
+            # in the weight manager and must remain owned by the LLM package.
+            self._close_llm_sessions()
+            import tiiny_runtime
+
+            package = tiiny_runtime.WeightPackage(
+                str(self.model_dir / self.config["weight_manifests"]["vision_encoder"])
+            )
+            llm_hashes = set(self._llm_weight_package.hashes)
+            owned = [int(h) for h in package.hashes if int(h) not in llm_hashes]
+            package.install(self.weight_manager, owned)
+            self._vision_owned_hashes = owned
+        else:
+            self._uninstall_llm_weights()
+            package = self._install_weight_component("vision_encoder")
+            self._vision_owned_hashes = None
+        self._vision_weight_package = package
         self._vision_weights_installed = True
 
     # ------------------------------------------------------------------
@@ -1103,6 +1141,7 @@ class NemoChonkModel(SessionOwner):
         token_ids: list[int] | None = None,
         handoff: bool = True,
         capture_dflash: bool = False,
+        cache_salt: bytes = b"",
     ) -> tuple[torch.Tensor, torch.Tensor]:
         s = self.prefill_length
         self._prefill_taps = None
@@ -1118,11 +1157,14 @@ class NemoChonkModel(SessionOwner):
         dsa_past = 0
         hidden_parts: list[torch.Tensor] = []
         logits: torch.Tensor | None = None
-        cache_entry = self._prefix_cache_lookup(token_ids) if token_ids is not None else None
+        cache_entry = (
+            self._prefix_cache_lookup(token_ids, cache_salt) if token_ids is not None else None
+        )
         if cache_entry is not None:
             past = int(cache_entry["length"])
             dsa_past = int(cache_entry["dsa_past"])
             self._prefill_saved = dict(cache_entry["saved"])
+            self._restore_prefix_kv(cache_entry)
             hidden_parts.append(torch.from_numpy(cache_entry["hidden"]))
             if past == total:
                 self.position = total
@@ -1292,9 +1334,15 @@ class NemoChonkModel(SessionOwner):
                 logits = final["logits"]
             past += chunk_len
             dsa_past += chunk_len
-            if token_ids is not None and past > 0:
+            if token_ids is not None and past == total:
                 self._prefix_cache_store(
-                    token_ids, past, dsa_past, hidden_parts, final["logits"]
+                    token_ids,
+                    past,
+                    dsa_past,
+                    hidden_parts,
+                    final["logits"],
+                    salt=cache_salt,
+                    kv=self._snapshot_prefix_kv(past) if not self._disable_prefix_cache else {},
                 )
         self.position = total
         self.dsa_position = dsa_past
@@ -1307,10 +1355,44 @@ class NemoChonkModel(SessionOwner):
         return logits, hidden
 
     @staticmethod
-    def _prefix_digest(token_ids: list[int]) -> bytes:
-        return hashlib.blake2b(np.asarray(token_ids, dtype=np.int32).tobytes(), digest_size=16).digest()
+    def _prefix_digest(token_ids: list[int], salt: bytes = b"") -> bytes:
+        h = hashlib.blake2b(digest_size=16)
+        if salt:
+            h.update(salt)
+        h.update(np.asarray(token_ids, dtype=np.int32).tobytes())
+        return h.digest()
 
-    def _prefix_cache_lookup(self, token_ids: list[int]) -> dict[str, Any] | None:
+    def _snapshot_prefix_kv(self, length: int) -> dict[str, np.ndarray]:
+        snapshots: dict[str, np.ndarray] = {}
+        for owner in ("cpre", "t02"):
+            if owner not in self.llm_graphs:
+                continue
+            session = self._llm(owner)
+            names = (
+                session.logical_input_names
+                if hasattr(session, "logical_input_names")
+                else session.input_names
+            )
+            for name in names:
+                if not name.startswith(("key_cache_", "value_cache_", "indexer_key_cache_")):
+                    continue
+                phys = session.port_map.resolve_input(name)
+                full = session.model.get_dev_input(phys).numpy()
+                snapshot = np.ascontiguousarray(full[:, :, :length, :])
+                snapshots[name] = snapshot
+        return snapshots
+
+    def _restore_prefix_kv(self, entry: dict[str, Any]) -> None:
+        snapshots = entry.get("kv")
+        if not snapshots:
+            return
+        for name, snapshot in snapshots.items():
+            owner = self._cache_owner_for(name, "") or "cpre"
+            session = self._llm(owner)
+            phys = session.port_map.resolve_input(name)
+            session.model.set_input_slice(phys, 2, 0, np.ascontiguousarray(snapshot))
+
+    def _prefix_cache_lookup(self, token_ids: list[int], salt: bytes = b"") -> dict[str, Any] | None:
         if self._disable_prefix_cache or not self._prefix_cache:
             return None
         lengths = sorted({int(entry["length"]) for entry in self._prefix_cache.values()}, reverse=True)
@@ -1320,9 +1402,9 @@ class NemoChonkModel(SessionOwner):
             remaining = len(token_ids) - length
             if 0 < remaining < 4:
                 continue
-            digest = self._prefix_digest(token_ids[:length])
+            digest = self._prefix_digest(token_ids[:length], salt)
             entry = self._prefix_cache.get(digest)
-            if entry is not None and int(entry["length"]) == length:
+            if entry is not None and int(entry["length"]) == length and entry.get("kv"):
                 self._prefix_cache.move_to_end(digest)
                 return entry
         return None
@@ -1334,22 +1416,30 @@ class NemoChonkModel(SessionOwner):
         dsa_past: int,
         hidden_parts: list[torch.Tensor],
         logits: torch.Tensor,
+        *,
+        salt: bytes = b"",
+        kv: dict[str, np.ndarray] | None = None,
     ) -> None:
         if self._disable_prefix_cache:
             return
-        digest = self._prefix_digest(token_ids[:length])
-        hidden = torch.cat(hidden_parts, dim=1).detach().numpy()
+        digest = self._prefix_digest(token_ids[:length], salt)
+        hidden = np.ascontiguousarray(hidden_parts[-1][:, -1:].detach().numpy())
         logits_np = logits.detach().numpy().astype(np.float16, copy=True)
+        if logits_np.ndim >= 2 and logits_np.shape[1] > 1:
+            logits_np = np.ascontiguousarray(logits_np[:, -1:, ...])
         argmax = int(np.argmax(logits_np.reshape(-1).astype(np.float32)))
+        kv = kv or {}
         entry = {
             "length": length,
             "dsa_past": dsa_past,
             "saved": dict(self._prefill_saved),
+            "kv": kv,
             "hidden": hidden,
             "logits": logits_np,
             "argmax": argmax,
         }
         size = sum(getattr(v, "nbytes", 0) for v in entry["saved"].values())
+        size += sum(v.nbytes for v in kv.values())
         size += hidden.nbytes + logits_np.nbytes
         if digest in self._prefix_cache:
             self._prefix_cache_bytes -= int(self._prefix_cache[digest].get("bytes", 0))
@@ -2258,12 +2348,34 @@ class NemoChonkModel(SessionOwner):
         patches = array.reshape(3, grid_h, 14, grid_w, 14).permute(1, 3, 0, 2, 4).reshape(grid_h * grid_w, 3 * 14 * 14)
         return F.pad(patches, (0, 640 - patches.shape[-1])).unsqueeze(0).to(torch.float16)
 
+    def _image_cache_key(self, image: Image.Image) -> bytes:
+        rgb = image if image.mode == "RGB" else image.convert("RGB")
+        h = hashlib.blake2b(digest_size=16)
+        h.update(f"{rgb.size[0]}x{rgb.size[1]}:{self.patches}:{self.vision_layers}".encode())
+        h.update(rgb.tobytes())
+        return h.digest()
+
     def encode_image(self, image: Image.Image) -> torch.Tensor:
+        key = self._image_cache_key(image)
+        cached = self._image_cache.get(key)
+        if cached is not None:
+            self._image_cache.move_to_end(key)
+            return cached.clone()
         self._ensure_vision_weights()
         try:
-            return self._encode_image(image)
+            embeds = self._encode_image(image)
         finally:
             self._uninstall_vision_weights()
+        cached = embeds.detach().to(torch.float16).cpu().clone()
+        if cached.numel() * cached.element_size() <= self._image_cache_limit:
+            if key in self._image_cache:
+                self._image_cache_bytes -= self._image_cache[key].numel() * self._image_cache[key].element_size()
+            self._image_cache[key] = cached
+            self._image_cache_bytes += cached.numel() * cached.element_size()
+            while self._image_cache and self._image_cache_bytes > self._image_cache_limit:
+                _, evicted = self._image_cache.popitem(last=False)
+                self._image_cache_bytes -= evicted.numel() * evicted.element_size()
+        return embeds
 
     def _encode_image(self, image: Image.Image) -> torch.Tensor:
         if self.patches != 512:
@@ -3185,6 +3297,14 @@ class NemoChonkModel(SessionOwner):
             ids = ids[:cut] + image_tokens + ids[cut:]
         if not ids or len(ids) >= self.max_context_length:
             raise ValueError("prompt length must be in [1, max_context_length)")
+        cache_salt = (
+            hashlib.blake2b(
+                image_embeds.detach().to(torch.float16).cpu().contiguous().numpy().tobytes(),
+                digest_size=16,
+            ).digest()
+            if image_embeds is not None
+            else b""
+        )
         self._ensure_llm_weights()
         token_embeds = self._embed_inputs(ids, image_embeds)
         self._reset_caches()
@@ -3228,9 +3348,10 @@ class NemoChonkModel(SessionOwner):
                 token_embeds,
                 need_all_hidden=use_mtp or dflash_mode,
                 greedy=argmax_mode,
-                token_ids=ids if image_embeds is None else None,
+                token_ids=ids,
                 handoff=not use_spec,
                 capture_dflash=dflash_mode,
+                cache_salt=cache_salt,
             )
             hidden = hidden_all[:, -1:]
             if use_mtp and not use_spec:

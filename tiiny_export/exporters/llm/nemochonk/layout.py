@@ -63,7 +63,7 @@ DSA_TOP_K = 2048
 # Per-tail-block resident expert overrides for expert offload experiments.
 BLOCK_RESIDENT_OVERRIDES: dict[int, int] = {}
 VISION_LAYERS = 30
-MTP_PREFIX = "mtp_layers.0"
+DFLASH_TAP_BLOCKS = (3, 12, 22, 32)
 
 # Blocks 0..32 use full 512-expert MoE tables inside one fused prefix graph.
 # The remaining MoE blocks keep the resident-448 + CPU-tail split.
@@ -85,50 +85,11 @@ TAIL_PREFILL_KEYS = (
 )
 PREFILL_GRAPH_KEYS = (PREFIX_PREFILL_KEY, *TAIL_PREFILL_KEYS)
 PREFILL_LARGE_KEYS = tuple(f"{key}_512" for key in PREFILL_GRAPH_KEYS)
-VERIFY_SEQUENCE_LENGTH = 3
-VERIFY_SEQUENCE_LENGTHS = (3,)
-MTP_PRIME_SEQUENCE_LENGTH = 32
-PREFIX_VERIFY_KEY = "vpre"
-PREFIX_VERIFY_CHUNK_SIZE = 8
-PREFIX_VERIFY_CHUNK_SPANS = {
-    f"vpre_{index}": (start, min(PREFIX_VERIFY_CHUNK_SIZE, len(PREFIX_BLOCKS) - start))
-    for index, start in enumerate(range(0, len(PREFIX_BLOCKS), PREFIX_VERIFY_CHUNK_SIZE))
-}
-PREFIX_VERIFY_CHUNK_KEYS = tuple(PREFIX_VERIFY_CHUNK_SPANS)
-TAIL_VERIFY_KEYS = (
-    "vt33_pre",
-    "vt33_post_34_pre",
-    "vt34_post_35_36_pre",
-    "vt36_post_37_pre",
-    "vt37_post_38_39_head",
-)
-VERIFY_GRAPH_KEYS = (*PREFIX_VERIFY_CHUNK_KEYS, *TAIL_VERIFY_KEYS)
-VERIFY_DEPTH_GRAPH_KEYS = {
-    depth: {
-        key: (key if depth == VERIFY_SEQUENCE_LENGTH else f"{key}_s{depth}")
-        for key in VERIFY_GRAPH_KEYS
-    }
-    for depth in VERIFY_SEQUENCE_LENGTHS
-}
-VERIFY_DENSE_GRAPH_KEYS = tuple(
-    dict.fromkeys(
-        actual
-        for mapping in VERIFY_DEPTH_GRAPH_KEYS.values()
-        for actual in mapping.values()
-    )
-)
-VERIFY_GRAPH_KEY_INFO = {
-    actual: (logical, depth)
-    for depth, mapping in VERIFY_DEPTH_GRAPH_KEYS.items()
-    for logical, actual in mapping.items()
-}
 SPARSE_GRAPHS = (
     "cpre_sparse",
     "t02_sparse",
     "ppre_sparse",
     "pt34_post_35_36_pre_sparse",
-    "vpre_sparse",
-    "vt34_post_35_36_pre_sparse",
 )
 SPARSE_SCAN_BUCKETS = (("4k", 4096), ("16k", 16384), ("64k", 65536))
 SPARSE_SCAN_KEYS = tuple(f"{key}_{tag}" for key in SPARSE_GRAPHS for tag, _ in SPARSE_SCAN_BUCKETS)
@@ -146,17 +107,6 @@ def sparse_scan_info(key: str) -> tuple[str, int | None]:
 
 INT8_EXPERT_RECORD_BYTES = 4096 * 768 * 2 + 4096 * 4 + 768 * 4
 MXFP4_EXPERT_RECORD_BYTES = (4096 * 384 + 768 * 2048) + (4096 * 24 + 768 * 128)
-DFLASH_TARGET_ARCH_LAYERS = (5, 21, 39, 57, 72)
-DFLASH_TAP_BLOCKS = (3, 12, 22, 32)
-DFLASH_BLOCK_SIZE = 8
-DFLASH_CTX_LENGTHS = (512, 64)
-DFLASH_CACHE_CAPACITY = 2560
-DFLASH_KEYS = (
-    *(f"dctx{length}" for length in DFLASH_CTX_LENGTHS),
-    f"dblock{DFLASH_BLOCK_SIZE}",
-)
-
-
 def fused_chunk_map() -> dict[str, tuple[int, ...]]:
     return {PREFIX_CHUNK_KEY: PREFIX_BLOCKS}
 
@@ -170,11 +120,10 @@ def int8_expert_specs(resident: int = RESIDENT_EXPERTS) -> tuple[tuple[str, int,
         )
         for index in OVERFLOW_MOE_BLOCKS
     ]
-    specs.append((MTP_PREFIX, 0, 512))
     return tuple(specs)
 
 
-def graph_keys(*, dflash: bool = False) -> dict[str, list[str]]:
+def graph_keys() -> dict[str, list[str]]:
     llm = [
         PREFIX_CHUNK_KEY,
         PREFIX_CHUNK_SPARSE_KEY,
@@ -186,12 +135,8 @@ def graph_keys(*, dflash: bool = False) -> dict[str, list[str]]:
         *TAIL_PREFILL_KEYS,
         *PREFILL_LARGE_KEYS,
         "pt34_post_35_36_pre_sparse",
-        *VERIFY_DENSE_GRAPH_KEYS,
-        "vpre_sparse",
-        "vt34_post_35_36_pre_sparse",
         *SPARSE_SCAN_KEYS,
-        *(DFLASH_KEYS if dflash else ()),
     ]
-    mtp = ["mtp_pre", "mtp_post", "mtp_post_hidden", "mtp_post_argmax", "mtp_prime"]
+    mtp: list[str] = []
     vision = ["v_patch", *(f"v_b{layer:02d}" for layer in range(VISION_LAYERS)), "v_post"]
     return {"llm": llm, "vision_encoder": vision, "mtp": mtp}

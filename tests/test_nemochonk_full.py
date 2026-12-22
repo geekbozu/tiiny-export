@@ -7,11 +7,11 @@ import pytest
 from tiiny_craft.weights.registry import BindingRegistry
 from tiiny_export.exporters.llm.nemochonk.craft.full_export import NemoChonkFullCraftPipeline
 from tiiny_export.exporters.llm.nemochonk.craft.specs import build_component_specs
-from tiiny_export.exporters.llm.nemochonk.layout import VERIFY_DENSE_GRAPH_KEYS, graph_keys
+from tiiny_export.exporters.llm.nemochonk.layout import graph_keys
 from tiiny_export.exporters.llm.nemochonk.specs import MODELS
 
 
-def test_full_declarations_cover_text_vision_and_mtp() -> None:
+def test_full_declarations_cover_text_and_vision() -> None:
     cfg = MODELS["nemochonk_nano_95b_a7b"]
     specs = build_component_specs(cfg)
     keys = graph_keys()
@@ -42,9 +42,6 @@ def test_full_declarations_cover_text_vision_and_mtp() -> None:
         "pt36_post_37_pre_512",
         "pt37_post_38_39_head_512",
         "pt34_post_35_36_pre_sparse",
-        *VERIFY_DENSE_GRAPH_KEYS,
-        "vpre_sparse",
-        "vt34_post_35_36_pre_sparse",
         "cpre_sparse_4k",
         "cpre_sparse_16k",
         "cpre_sparse_64k",
@@ -57,14 +54,8 @@ def test_full_declarations_cover_text_vision_and_mtp() -> None:
         "pt34_post_35_36_pre_sparse_4k",
         "pt34_post_35_36_pre_sparse_16k",
         "pt34_post_35_36_pre_sparse_64k",
-        "vpre_sparse_4k",
-        "vpre_sparse_16k",
-        "vpre_sparse_64k",
-        "vt34_post_35_36_pre_sparse_4k",
-        "vt34_post_35_36_pre_sparse_16k",
-        "vt34_post_35_36_pre_sparse_64k",
     ]
-    assert len(keys["mtp"]) == 5
+    assert keys["mtp"] == []
     assert len(keys["vision_encoder"]) == 32
 
 
