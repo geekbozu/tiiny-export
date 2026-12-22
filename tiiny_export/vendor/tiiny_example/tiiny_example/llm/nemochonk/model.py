@@ -8,6 +8,7 @@ import json
 import os
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -145,6 +146,7 @@ class NemoChonkModel(SessionOwner):
         self._prefill_dsa_active = self.context_length
         self._prefill_dirty = False
         self._zero_buffers: dict[tuple, np.ndarray] = {}
+        self._cpu_executor: ThreadPoolExecutor | None = None
         self._mtp_sessions: dict[str, Any] = {}
         self._mtp_prime_bound = False
         self._verify_sessions: dict[str, Any] = {}
@@ -247,7 +249,37 @@ class NemoChonkModel(SessionOwner):
         self._prefill_started_keys: set[str] = set()
         self._mtp_caches: dict[str, Any] = {}
         self._reset_caches()
+        self._init_cpu_executor()
         logger.info("Loaded NemoChonk package from %s in %.2fs", root, time.perf_counter() - load_start)
+
+    @staticmethod
+    def _pin_cpu_executor() -> None:
+        try:
+            os.sched_setaffinity(0, {11})
+        except OSError:
+            pass
+
+    def _init_cpu_executor(self) -> None:
+        if not self._int8 or self._int8.get("multi_fn") is None:
+            return
+        try:
+            # Warm the native pool on this thread so its affinity is the 8th big core.
+            self._cpu_moe_weighted_impl(
+                "layers.59",
+                torch.zeros((1, 1, 768), dtype=torch.float16),
+                torch.zeros((1, 1, 1), dtype=torch.long),
+                torch.ones((1, 1, 1), dtype=torch.float32),
+                1,
+            )
+        except Exception:
+            pass
+        if os.environ.get("NEMOCHONK_PREFILL_OVERLAP", "1") == "0":
+            return
+        self._cpu_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="nemochonk-cpu-moe",
+            initializer=self._pin_cpu_executor,
+        )
 
     def _load_int8_asset(self, root: Path, config: dict[str, Any]) -> dict[str, Any] | None:
         spec = config.get("int8_experts")
@@ -1007,6 +1039,60 @@ class NemoChonkModel(SessionOwner):
         chunks.append(remaining)
         return chunks
 
+    def _prefill_prefix_chunk(
+        self,
+        entry: tuple[int, int, bool, str],
+        token_embeds: list[torch.Tensor],
+        past: int,
+        dsa_past: int,
+        capture_dflash: bool,
+    ) -> dict[str, Any]:
+        bucket_len, chunk_len, dense_chunk, sparse_tag = entry
+        large_bucket = bucket_len == 512 and dense_chunk
+        streams = torch.zeros((1, bucket_len, 3072), dtype=torch.float16)
+        if chunk_len == bucket_len:
+            chunk_embeds = torch.stack(token_embeds[past : past + chunk_len], dim=1).reshape(
+                1, bucket_len, 3072
+            )
+            streams.copy_(chunk_embeds)
+        else:
+            chunk_embeds = torch.cat(
+                [e.reshape(1, 1, 3072) for e in token_embeds[past : past + chunk_len]], dim=1
+            )
+            streams[:, :chunk_len] = chunk_embeds
+        streams = streams.repeat(1, 1, 3)
+        linear_mask = np.zeros((1, bucket_len), dtype=np.float16)
+        linear_mask[0, :chunk_len] = 1.0
+        current_len = torch.tensor([chunk_len], dtype=torch.int32)
+        past_len = torch.tensor([dsa_past], dtype=torch.int32)
+        ppre_key = (
+            "ppre_512"
+            if large_bucket
+            else ("ppre" if dense_chunk else f"ppre_sparse{sparse_tag}")
+        )
+        ppre_outputs = ("streams", "tap_0", "tap_1", "tap_2", "tap_3") if capture_dflash else ("streams",)
+        ppre_result = self._run_prefill(
+            ppre_key,
+            {
+                "streams": streams,
+                "current_len": current_len,
+                "linear_mask": linear_mask,
+                "past_len": past_len,
+            },
+            ppre_outputs,
+        )
+        chunk_taps = (
+            [ppre_result[f"tap_{i}"][:, :chunk_len].to(torch.float16) for i in range(4)]
+            if capture_dflash
+            else []
+        )
+        return {
+            "streams": ppre_result["streams"],
+            "taps": chunk_taps,
+            "chunk_len": chunk_len,
+            "bucket_len": bucket_len,
+        }
+
     def _prefill_prompt(
         self,
         token_embeds: list[torch.Tensor],
@@ -1066,45 +1152,49 @@ class NemoChonkModel(SessionOwner):
                 size = min(s, left)
                 plan.append((s, size, False, self._sparse_scan_tag(cursor + size)))
             cursor += size
-        for bucket_len, chunk_len, dense_chunk, sparse_tag in plan:
+        starts: list[int] = []
+        cursor = past
+        for entry in plan:
+            starts.append(cursor)
+            cursor += entry[1]
+        prefix_data: dict[int, dict[str, Any]] = {}
+        next_prefix = 1
+        for chunk_index, (bucket_len, chunk_len, dense_chunk, sparse_tag) in enumerate(plan):
             large_bucket = bucket_len == 512 and dense_chunk
             suffix = "_512" if large_bucket else ""
-            streams = torch.zeros((1, bucket_len, 3072), dtype=torch.float16)
-            if chunk_len == bucket_len:
-                chunk_embeds = torch.stack(token_embeds[past : past + chunk_len], dim=1).reshape(1, bucket_len, 3072)
-                streams.copy_(chunk_embeds)
-            else:
-                chunk_embeds = torch.cat(
-                    [e.reshape(1, 1, 3072) for e in token_embeds[past : past + chunk_len]], dim=1
+            if chunk_index not in prefix_data:
+                prefix_data[chunk_index] = self._prefill_prefix_chunk(
+                    plan[chunk_index], token_embeds, starts[chunk_index], starts[chunk_index], capture_dflash
                 )
-                streams[:, :chunk_len] = chunk_embeds
-            streams = streams.repeat(1, 1, 3)
+            prefix_entry = prefix_data.pop(chunk_index)
+            streams = prefix_entry["streams"]
+            chunk_taps = prefix_entry["taps"]
             linear_mask = np.zeros((1, bucket_len), dtype=np.float16)
             linear_mask[0, :chunk_len] = 1.0
             current_len = torch.tensor([chunk_len], dtype=torch.int32)
             past_len = torch.tensor([dsa_past], dtype=torch.int32)
-            ppre_key = (
-                "ppre_512"
-                if large_bucket
-                else ("ppre" if dense_chunk else f"ppre_sparse{sparse_tag}")
-            )
-            ppre_outputs = ("streams", "tap_0", "tap_1", "tap_2", "tap_3") if capture_dflash else ("streams",)
-            ppre_result = self._run_prefill(
-                ppre_key,
-                {
-                    "streams": streams,
-                    "current_len": current_len,
-                    "linear_mask": linear_mask,
-                    "past_len": past_len,
-                },
-                ppre_outputs,
-            )
-            streams = ppre_result["streams"]
-            chunk_taps = (
-                [ppre_result[f"tap_{i}"][:, :chunk_len].to(torch.float16) for i in range(4)]
-                if capture_dflash
-                else []
-            )
+            next_prefix = max(next_prefix, chunk_index + 1)
+
+            def cpu_call(prefix_name: str, latent_in: torch.Tensor, indices: torch.Tensor, weights_in: torch.Tensor):
+                nonlocal next_prefix
+                executor = self._cpu_executor
+                if executor is None:
+                    return self._cpu_moe_weighted_impl(
+                        prefix_name, latent_in, indices, weights_in, chunk_len
+                    )
+                future = executor.submit(
+                    self._cpu_moe_weighted_impl, prefix_name, latent_in, indices, weights_in, chunk_len
+                )
+                if next_prefix < len(plan) and next_prefix not in prefix_data:
+                    prefix_data[next_prefix] = self._prefill_prefix_chunk(
+                        plan[next_prefix],
+                        token_embeds,
+                        starts[next_prefix],
+                        starts[next_prefix],
+                        capture_dflash,
+                    )
+                    next_prefix += 1
+                return future.result()
 
             def handoff_outputs(handle):
                 streams_h = handle[1].output("streams")
@@ -1117,8 +1207,8 @@ class NemoChonkModel(SessionOwner):
                 {"streams": streams, "current_len": current_len, "linear_mask": linear_mask},
             )
             pre33 = self._prefill_finish(h_pre, ("latent", "indices", "weights"))
-            latent = self._cpu_moe_weighted(
-                BLOCKS[33][4] or "", pre33["latent"], pre33["indices"], pre33["weights"], chunk_len
+            latent = cpu_call(
+                BLOCKS[33][4] or "", pre33["latent"], pre33["indices"], pre33["weights"]
             )
             streams_h, shared_h = handoff_outputs(h_pre)
             h_post34 = self._prefill_start(
@@ -1133,8 +1223,8 @@ class NemoChonkModel(SessionOwner):
             )
             next34 = self._prefill_finish(h_post34, ("latent", "indices", "weights"))
             h_pre = h_post34
-            latent = self._cpu_moe_weighted(
-                BLOCKS[34][4] or "", next34["latent"], next34["indices"], next34["weights"], chunk_len
+            latent = cpu_call(
+                BLOCKS[34][4] or "", next34["latent"], next34["indices"], next34["weights"]
             )
             streams_h, shared_h = handoff_outputs(h_pre)
             post3536_key = (
@@ -1155,8 +1245,8 @@ class NemoChonkModel(SessionOwner):
             )
             next36 = self._prefill_finish(h_post36, ("latent", "indices", "weights"))
             h_pre = h_post36
-            latent = self._cpu_moe_weighted(
-                BLOCKS[36][4] or "", next36["latent"], next36["indices"], next36["weights"], chunk_len
+            latent = cpu_call(
+                BLOCKS[36][4] or "", next36["latent"], next36["indices"], next36["weights"]
             )
             streams_h, shared_h = handoff_outputs(h_pre)
             h_post37 = self._prefill_start(
@@ -1171,8 +1261,8 @@ class NemoChonkModel(SessionOwner):
             )
             next37 = self._prefill_finish(h_post37, ("latent", "indices", "weights"))
             h_pre = h_post37
-            latent = self._cpu_moe_weighted(
-                BLOCKS[37][4] or "", next37["latent"], next37["indices"], next37["weights"], chunk_len
+            latent = cpu_call(
+                BLOCKS[37][4] or "", next37["latent"], next37["indices"], next37["weights"]
             )
             streams_h, shared_h = handoff_outputs(h_pre)
             last_chunk = past + chunk_len == total
@@ -1469,6 +1559,16 @@ class NemoChonkModel(SessionOwner):
         return torch.from_numpy(out)
 
     def _cpu_moe_weighted(
+        self,
+        prefix: str,
+        latent: torch.Tensor,
+        indices: torch.Tensor,
+        weights: torch.Tensor,
+        valid_len: int,
+    ) -> torch.Tensor:
+        return self._cpu_moe_weighted_impl(prefix, latent, indices, weights, valid_len)
+
+    def _cpu_moe_weighted_impl(
         self,
         prefix: str,
         latent: torch.Tensor,
