@@ -1321,9 +1321,7 @@ class NemoChonkSparseDSAAttention(nn.Module):
         self.v_cache = KVCache(axis=2, need_align=True, write_back=True)
         self.i_cache = KVCache(axis=2, need_align=True, write_back=True)
         self.gather = Gather(dim=0)
-        self.attention = FlashAttention(
-            num_heads=self.heads, num_kv_heads=1, is_causal=False, kv_tile_size=2048
-        )
+        self.attention = FlashAttention(num_heads=self.heads, num_kv_heads=1, is_causal=False)
         self.set_checkpoint_bindings(
             {
                 "wq.weight": CheckpointBinding(f"{prefix}.wq.weight", absolute=True),
