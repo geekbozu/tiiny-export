@@ -369,13 +369,21 @@ static void run_mx_task_scalar(int tid, int task) {
 
 
 static void pack_blocked(int8_t *dst, const int8_t *src, int cols, int nrows, int npairs, int blocks) {
+    const int groups = blocks / 4;
     for (int p = 0; p < npairs; ++p) {
         int r0 = p * 2 < nrows ? p * 2 : nrows - 1;
         int r1 = p * 2 + 1 < nrows ? p * 2 + 1 : r0;
-        for (int b = 0; b < blocks; ++b) {
-            int8_t *d = dst + ((int64_t)p * blocks + b) * 16;
-            memcpy(d, src + (int64_t)r0 * cols + b * 8, 8);
-            memcpy(d + 8, src + (int64_t)r1 * cols + b * 8, 8);
+        const int8_t *s0 = src + (int64_t)r0 * cols;
+        const int8_t *s1 = src + (int64_t)r1 * cols;
+        int8_t *dp = dst + (int64_t)p * blocks * 16;
+        for (int g = 0; g < groups; ++g) {
+            int8x16x2_t a0 = vld2q_s8(s0 + g * 32);
+            int8x16x2_t a1 = vld2q_s8(s1 + g * 32);
+            int8_t *d = dp + g * 64;
+            vst1q_s8(d, vcombine_s8(vget_low_s8(a0.val[0]), vget_low_s8(a1.val[0])));
+            vst1q_s8(d + 16, vcombine_s8(vget_high_s8(a0.val[0]), vget_high_s8(a1.val[0])));
+            vst1q_s8(d + 32, vcombine_s8(vget_low_s8(a0.val[1]), vget_low_s8(a1.val[1])));
+            vst1q_s8(d + 48, vcombine_s8(vget_high_s8(a0.val[1]), vget_high_s8(a1.val[1])));
         }
     }
 }
@@ -393,12 +401,10 @@ static inline void decode_pair_group(const uint8_t *p0, const uint8_t *p1, int8x
     int8x16_t h0 = vqtbl1q_s8(lut, vshrq_n_u8(v0, 4));
     int8x16_t l1 = vqtbl1q_s8(lut, vandq_u8(v1, m));
     int8x16_t h1 = vqtbl1q_s8(lut, vshrq_n_u8(v1, 4));
-    int8x16_t s0a = vzip1q_s8(l0, h0), s0b = vzip2q_s8(l0, h0);
-    int8x16_t s1a = vzip1q_s8(l1, h1), s1b = vzip2q_s8(l1, h1);
-    *a0 = vcombine_s8(vget_low_s8(s0a), vget_low_s8(s1a));
-    *a1 = vcombine_s8(vget_high_s8(s0a), vget_high_s8(s1a));
-    *a2 = vcombine_s8(vget_low_s8(s0b), vget_low_s8(s1b));
-    *a3 = vcombine_s8(vget_high_s8(s0b), vget_high_s8(s1b));
+    *a0 = vcombine_s8(vget_low_s8(l0), vget_low_s8(l1));
+    *a1 = vcombine_s8(vget_high_s8(l0), vget_high_s8(l1));
+    *a2 = vcombine_s8(vget_low_s8(h0), vget_low_s8(h1));
+    *a3 = vcombine_s8(vget_high_s8(h0), vget_high_s8(h1));
 }
 
 #define DEFINE_RUN_CHUNK(NP) \
