@@ -1160,6 +1160,11 @@ class NemoChonkModel(SessionOwner):
         dflash_parts: list[torch.Tensor] = []
         total = len(token_embeds)
         self._ensure_llm_weights()
+        # Allocate persistent KV/indexer caches before any transient prefill
+        # scratch sessions so large scratch blocks stay contiguous after them.
+        for owner_key in ("cpre", "t02"):
+            if owner_key in self.llm_graphs:
+                self._llm(owner_key)
         # Keep the shared-cache owner sessions open across requests; _reset_caches
         # zeroes their caches/states before each prefill.
         self._close_decode_sessions(preserve_shared_caches=True)
@@ -1197,11 +1202,7 @@ class NemoChonkModel(SessionOwner):
             left = total - cursor
             dense_left = min(left, max(0, self.dsa_dense_limit - cursor))
             if dense_left > 0:
-                if (
-                    dense_left >= 192
-                    and "ppre_512" in self.llm_graphs
-                    and total <= self.dsa_dense_limit
-                ):
+                if dense_left >= 192 and "ppre_512" in self.llm_graphs:
                     size = min(512, dense_left)
                     plan.append((512, size, True, ""))
                 else:
@@ -1498,9 +1499,8 @@ class NemoChonkModel(SessionOwner):
                 if not name.startswith(("key_cache_", "value_cache_", "indexer_key_cache_")):
                     continue
                 phys = session.port_map.resolve_input(name)
-                full = session.model.get_dev_input(phys).numpy()
-                snapshot = np.ascontiguousarray(full[:, :, :length, :])
-                snapshots[name] = snapshot
+                snapshot = session.model.get_dev_input(phys).slice_numpy(2, 0, length)
+                snapshots[name] = np.ascontiguousarray(snapshot)
         return snapshots
 
     def _restore_prefix_kv(self, entry: dict[str, Any]) -> None:

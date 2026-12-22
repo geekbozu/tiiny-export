@@ -344,3 +344,24 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
 - Validation at2199 tokens (first sparse bucket `ppre_sparse_4k`, sparse decode `t02_sparse_4k`): first run wall72.32s / prefill34.68s / decode2.84s; second run **cache hit prefill0.043s**, wall2.90s, **tokens identical** (`[34,1073,2731,1376]` both); cache entry38.11MB. Confirms context restore exact for sparse path, but sparse prefill is still slow (~63 tok/s; 64-token sparse chunks), so true 256K performance remains unsolved.
 - 1K dense regression rechecked after changes: cold prefill5.887s, cache hit0.040s, 64/64 tokens identical over3 runs.
 - Device runtime synced. Sparse long-context still needs larger sparse prefill buckets/chunking, allocator compaction or clean bucket-switch memory layout, and 128K/256K validation.
+
+### Native runtime coalescing slab allocator + session leak fix (2026-12-22)
+
+- Root cause of `MemoryFragmented`: every `HmSession.close()` cleared `_initial_outputs` but not `_initial_inputs`; `configure_state` stored `DeviceTensor` snapshots of all conv/state input buffers there, so hundreds of closed sessions kept ~670 MB of scattered 135 KB/393 KB device buffers alive. Those holes prevented large sparse prefill/decode workspace allocations (205-410 MB) from finding contiguous space even after sessions closed.
+- Fixed `HmSession.close()` to clear `_initial_inputs` and `_state_pairs`.
+- Added native runtime coalescing DDR slab allocator in `tiiny_runtime` (`Xh2aDevice::allocate/free_raw`, `SuballocState`): reserves DDR pool as one backing allocation at first DDR alloc, serves all DDR `DeviceBuffer`s from best-fit coalescing free blocks (4 KiB aligned), frees backing in device destructor; non-DDR pools still use direct driver IOCTL. This turns driver non-coalescing holes into a single internal free list.
+- Cross-built runtime extension for device Debian12 (GCC12 cross sysroot, `-mno-outline-atomics`, linked libatomic); installed in place with backup `_xh2_direct...so.orig`.
+- With slab + leak fix and full dense512+sparse512-capable runtime: 2199-token prompt (dense512 prefix + sparse4k tail) prefill **27.617 s**, decode2.80 s; cache hit prefill **0.039 s**, wall2.85 s, tokens identical. (Previously failed `MemoryFragmented` / needed dense64 workaround at34.68 s.) Runtime slab error reporting includes internal free/maxcontig stats.
+
+### Slice-only native snapshot read (2026-12-22)
+
+- Added `DeviceTensor.slice_numpy(axis, offset, length)` to the native runtime binding; it transfers only the requested contiguous slice via `transfer_d2h` spans instead of unpacking the full 2.68 GB cache.
+- `_snapshot_prefix_kv` now snapshots `slice_numpy(2, 0, length)` per cache tensor. 981-token prompt: snapshot transfers only ~10 MiB KV slice instead of2.68 GB; cold wall **45.83 → 44.04 s**, cold prefill5.745 s unchanged, decode contention removed (6.04→5.08 s), cache hit prefill0.036 s, 64/64 tokens identical.
+
+### Context slice read, eviction, and sparse512 compile/performance findings (2026-12-22)
+
+- Native `DeviceTensor.slice_numpy(axis, offset, length)` added; `_snapshot_prefix_kv` transfers only the valid prefix slice. 1K test: cold decode contention gone (decode6.04→5.08 s; cold wall45.83→44.04 s). Image/text requests also lose snapshot overhead: image first prefill1.898 s, second image4.29 s wall, repeated image1.17 s (prefill0.033), text after images1.64 s wall (prefill0.483).
+- Context cache LRU eviction test (`NEMOCHONK_CONTEXT_CACHE_GB=0.07`, limit71.7 MB, 3 different ~1K prompts): entries stayed at **2 (52.4 MB)**; oldest alpha evicted and subsequent alpha request missed (prefill5.235 s vs hit prefill0.055 s). Repeated tokens match.
+- Tried sparse512 graph rebuild (raw 512-query sparse attention, then tiled64 sparse attention wrapper) to cut sparse prefill launches. Raw512 compile tasks ran >14 min without completing even 4 graphs; tiled64 wrapper also >7 min without completing; both builds killed and sparse512 code/config/test changes reverted to keep the 66-graph package stable. Compiler scaling for the 512-query sparse graph makes this build impractical.
+- Sparse64 performance profile at2199 tokens (dense512 first2K + sparse4k tail, new runtime, cache off): dense `ppre_512` 3.676 s/4 chunks; sparse `ppre_sparse_4k` **14.265 s/3 chunks =4.76 s per64-token chunk**; sparse tail `pt34_post_35_36_pre_sparse_4k` 1.966 s/3; CPU tail layers1.4-1.8 s each; total prefill27.67 s, cache-hit prefill0.055 s. Sparse attention is compute/TopK-bound (~74 ms/token pure sparse), so 256K pure-sparse prefill would be hours; larger buckets reduce launch overhead but not this core cost. True256K prefill remains blocked on sparse attention kernel/algorithm cost, not allocator/cache.
+- Runtime fixes verified with production package: 1K cache hit0.036 s exact; 2199 sparse hit0.055 s exact; vision OCR/repeat `481516234` and portrait `CODE 77` exact with new runtime and slice snapshot.

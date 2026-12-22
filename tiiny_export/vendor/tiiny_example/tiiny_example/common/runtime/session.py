@@ -145,7 +145,9 @@ class HmSession:
         if self.model is not None:
             self._last_state.clear()
             self._initial_outputs.clear()
+            self._initial_inputs.clear()
             self._state_consumers.clear()
+            self._state_pairs.clear()
             self.model.close()
             self.model = None
 

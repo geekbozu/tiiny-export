@@ -64,6 +64,8 @@ DSA_TOP_K = 2048
 BLOCK_RESIDENT_OVERRIDES: dict[int, int] = {}
 VISION_LAYERS = 30
 DFLASH_TAP_BLOCKS = (3, 12, 22, 32)
+VERIFY_SEQUENCE_LENGTH = 3
+MTP_PREFIX = "mtp_layers.0"
 
 # Blocks 0..32 use full 512-expert MoE tables inside one fused prefix graph.
 # The remaining MoE blocks keep the resident-448 + CPU-tail split.
@@ -93,8 +95,6 @@ SPARSE_GRAPHS = (
 )
 SPARSE_SCAN_BUCKETS = (("4k", 4096), ("16k", 16384), ("64k", 65536))
 SPARSE_SCAN_KEYS = tuple(f"{key}_{tag}" for key in SPARSE_GRAPHS for tag, _ in SPARSE_SCAN_BUCKETS)
-
-
 def sparse_scan_info(key: str) -> tuple[str, int | None]:
     for tag, length in SPARSE_SCAN_BUCKETS:
         suffix = f"_{tag}"
