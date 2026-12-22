@@ -15,6 +15,7 @@ from tiiny_export.exporters.llm.nemochonk.layout import (
     INT8_EXPERT_RECORD_BYTES,
     MAX_CONTEXT_LENGTH,
     MTP_PRIME_SEQUENCE_LENGTH,
+    MXFP4_EXPERT_RECORD_BYTES,
     OVERFLOW_MOE_BLOCKS,
     PREFILL_SEQUENCE_LENGTH,
     PREFIX_VERIFY_CHUNK_KEYS,
@@ -75,17 +76,28 @@ class NemoChonkConfigBuilder:
             for component, path in registry.get_weight_manifests(("llm", "vision_encoder")).items()
         }
         int8_specs = int8_expert_specs(self.cfg.expert_resident)
+        expert_format = os.environ.get("NEMOCHONK_CPU_EXPERT_FORMAT", "mxfp4")
+        if expert_format == "mxfp4":
+            asset_path = "overflow_mxfp4.bin"
+            record_bytes = MXFP4_EXPERT_RECORD_BYTES
+        else:
+            asset_path = "overflow_int8.bin"
+            record_bytes = INT8_EXPERT_RECORD_BYTES
         int8_asset = {
-            "path": "overflow_int8.bin",
-            "record_bytes": INT8_EXPERT_RECORD_BYTES,
+            "path": asset_path,
+            "record_bytes": record_bytes,
             "prefixes": [
                 {"prefix": prefix, "first": first, "count": count, "base_record": base}
                 for (prefix, first, count), base in zip(int8_specs, self._int8_bases(int8_specs), strict=True)
             ],
         }
+        if expert_format == "mxfp4":
+            int8_asset["format"] = "mxfp4"
         overflow_path = self.output_dir / int8_asset["path"]
         if overflow_path.is_file():
-            int8_asset["record_samples"] = int8_record_samples(overflow_path, int8_specs)
+            int8_asset["record_samples"] = int8_record_samples(
+                overflow_path, int8_specs, record_bytes=record_bytes
+            )
         return {
             "model_name": self.model_name,
             "tokenizer_dir": self.model_name,

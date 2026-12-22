@@ -285,3 +285,16 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
 - Added async CPU MoE executor for prefill: CPU tail MoE runs on the pinned 8th big core (7 native workers on other big cores), while main thread drives NPU `ppre` prefix for the next prefill chunk. One future prefix is prefetched per tail CPU call; decode/verify CPU calls stay on the original direct pinned-main path.
 - Controlled A/B 1K code prefill (same process config, `NEMOCHONK_PREFILL_OVERLAP=0` vs `1`): **5.97 s → 5.51 s** (−0.46 s, −7.7% prefill). Full 1K code output stayed exact: 335 generated / 223 reasoning tokens, 410-char `merge_sorted` answer, plain==DFlash.
 - Limitation: prefill has only 2 chunks at 1K (512-bucket), so only one `ppre` (~1.2 s) can overlap a ~0.26 s CPU tail call; max overlap with chunk pipeline is ~25% of CPU MoE (CPU total ~2.1 s of 6 s prefill). Decode/verify still serial because tail CPU MoE depends on NPU router/output and next NPU stage depends on CPU latent; true decode parallel needs same-block CPU/NPU expert sharding (dynamic MoE placement) or split shared-FFN graphs.
+
+### MXFP4 CPU production flip + verify micro-profile (2026-12-21)
+
+- CPU overflow path flipped to lossless source MXFP4 (`overflow_mxfp4.bin`, 8.56 GB vs 16.16 GB int8; format/config and materializer wired into exporter default `NEMOCHONK_CPU_EXPERT_FORMAT=mxfp4`; int8 remains selectable). Runtime MTP fallback handles mxfp4 via multi kernel.
+- Fixed-row CPU kernel vectorized for n=2/3/4; n=1 still ~5.41 ms/64 experts vs int8 9.82 ms.
+- Model-level 1K code (S3 DFlash): exact internal parity; DFlash **13.27 tok/s** vs plain **11.57** (+14.7%), 307 generated/193 reasoning (source-lossless CPU weights shift target behavior vs old int8 335-token branch). Batch time ~160 ms; no net speed gain over old int8 because verify drops ~6 ms while acceptance mix/output branch differs; keeps quality + memory win (CPU RAM -7.6 GB).
+- DFlash 2-row head experiment: sliced head rows1..3 while keeping block_size8/mask/caches exact. Draft acceptance histogram unchanged `{1:44,2:32,3:76}`, target parity exact, but warm propose stayed ~24 ms (tied target `output.weight` 0.805 GB/flagship LM-head fill dominates, not row count). Reverted graph/weights to baseline dblock8.
+- Verify per-batch profile after MXFP4 + shared control buffers (S3, 1K prompt, 12 batches):
+  - `_verify_execute` avg **131.0 ms**: `vrun` (NPU) **113.74 ms**, CPU MoE total **13.39 ms** (C kernel essentially all of it), `_vset` 2.77 ms (13 calls), `_vout` 2.16 ms (18 calls), `_valias` 0.24 ms, state swaps 0.41 ms.
+  - NPU prefix `vpre_0..4` = 92.2 ms (21-24.5 each), tail NPU ~21.5 ms; NPU alone is at the practical memory fill ceiling (~70-75 GB/s), no large slack.
+  - Shared `current_len`/`linear_mask`/`past_len` device aliases + removing `_vout` clones cut host overhead; CPU MoE serial remains ~13 ms; host ~4-5 ms.
+  - Budget under fixed SSFP8 non-experts + 256K: S3 verify bytes ~6.94 GB; at 70-75 GB/s floor ~93-99 ms + CPU + draft ~19-24 ms -> theoretical ~17-18 tok/s; 20 needs non-expert bytes/draft reduction.
+- Device production package updated in place with MXFP4 asset/config + runtime; rollback backup in `/data/tiiny-ops/nemochonk/backup-dflash-opt` (old int8 config/manifest/dblock/weight tail). Tests 23 pass.

@@ -340,9 +340,16 @@ class NemoChonkFullCraftPipeline(CraftExportPipeline):
         if weight_group != "llm":
             return {}
         written = materialize_lookup_assets(resolver, self.lookup_assets(), bundle_root)
-        from .int8_asset import materialize_int8_asset
+        import os
 
-        written.update(materialize_int8_asset(resolver, bundle_root, resident=self.expert_resident))
+        if os.environ.get("NEMOCHONK_CPU_EXPERT_FORMAT", "mxfp4") == "mxfp4":
+            from .mxfp4_asset import materialize_mxfp4_asset
+
+            written.update(materialize_mxfp4_asset(resolver, bundle_root, resident=self.expert_resident))
+        else:
+            from .int8_asset import materialize_int8_asset
+
+            written.update(materialize_int8_asset(resolver, bundle_root, resident=self.expert_resident))
         return {"llm": written}
 
 

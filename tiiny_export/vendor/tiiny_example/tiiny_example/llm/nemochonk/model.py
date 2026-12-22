@@ -150,6 +150,7 @@ class NemoChonkModel(SessionOwner):
         self._mtp_sessions: dict[str, Any] = {}
         self._mtp_prime_bound = False
         self._verify_sessions: dict[str, Any] = {}
+        self._verify_control_owner: Any | None = None
         self._verify_swaps: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
         self._verify_current_swaps: dict[tuple[str, str], str] = {}
         self._dflash_sessions: dict[str, Any] = {}
@@ -1455,7 +1456,20 @@ class NemoChonkModel(SessionOwner):
         int8 = self._int8
         rec = self._int8_record(prefix, expert)
         latent_np = latent.detach().numpy() if isinstance(latent, torch.Tensor) else np.asarray(latent)
-        x = np.ascontiguousarray(latent_np.reshape(768), dtype=np.float32)
+        x = np.ascontiguousarray(latent_np.reshape(1, 768), dtype=np.float32)
+        if int8.get("fn") is None:
+            recs = np.array([rec], dtype=np.uint64)
+            row_ids = np.zeros(1, dtype=np.int32)
+            offsets = np.array([0, 1], dtype=np.int32)
+            mweights = np.ones(1, dtype=np.float32)
+            outbuf = np.zeros((1, 768), dtype=np.float32)
+            int8["multi_fn"](
+                1, recs.ctypes.data, row_ids.ctypes.data, offsets.ctypes.data,
+                mweights.ctypes.data, x.ctypes.data, outbuf.ctypes.data,
+            )
+            np.copyto(int8["out_fp16"].reshape(768), outbuf[0], casting="unsafe")
+            return self._overflow_out
+        x = x.reshape(768)
         act, xi, ai, out = int8["act"], int8["xi"], int8["ai"], int8["out"]
         int8["fn"](
             rec,
@@ -1484,7 +1498,27 @@ class NemoChonkModel(SessionOwner):
     ) -> torch.Tensor:
         int8 = self._int8
         latent_np = latent.detach().numpy() if isinstance(latent, torch.Tensor) else np.asarray(latent)
-        x = np.ascontiguousarray(latent_np.reshape(768), dtype=np.float32)
+        x = np.ascontiguousarray(latent_np.reshape(1, 768), dtype=np.float32)
+        if int8.get("fn") is None:
+            n = len(selected)
+            if n:
+                recs = np.array(
+                    [self._int8_record(prefix, int(global_id)) for global_id in selected], dtype=np.uint64
+                )
+                row_ids = np.zeros(n, dtype=np.int32)
+                offsets = np.arange(n + 1, dtype=np.int32)
+                mweights = np.ones(n, dtype=np.float32)
+                outbuf = np.zeros((n, 768), dtype=np.float32)
+                int8["multi_fn"](
+                    n, recs.ctypes.data, row_ids.ctypes.data, offsets.ctypes.data,
+                    mweights.ctypes.data, x.ctypes.data, outbuf.ctypes.data,
+                )
+                acc = (outbuf * np.asarray(weights, dtype=np.float32)[:, None]).sum(axis=0)
+            else:
+                acc = np.zeros(768, dtype=np.float32)
+            np.copyto(int8["out_fp16"].reshape(768), acc, casting="unsafe")
+            return self._overflow_out
+        x = x.reshape(768)
         act, xi, ai, out = int8["act"], int8["xi"], int8["ai"], int8["out"]
         acc = np.zeros(768, dtype=np.float32)
         for global_id, weight in zip(selected, weights, strict=True):
@@ -2273,6 +2307,7 @@ class NemoChonkModel(SessionOwner):
         for session in list(self._verify_sessions.values()):
             session.close()
         self._verify_sessions = {}
+        self._verify_control_owner = None
         self._verify_swaps = {}
         self._verify_current_swaps = {}
 
@@ -2307,6 +2342,19 @@ class NemoChonkModel(SessionOwner):
                 graph_key=self._verify_graph_key(key),
             )
             self._bind_shared_caches(key, session)
+            owner = self._verify_control_owner
+            if owner is None:
+                self._verify_control_owner = session
+                for name in ("current_len", "linear_mask", "past_len"):
+                    if session.has_input(name):
+                        session.zero_input(name)
+            else:
+                for name in ("current_len", "linear_mask", "past_len"):
+                    if session.has_input(name) and owner.has_input(name):
+                        session.set_runtime_input(
+                            name,
+                            owner.model.get_dev_input(owner.port_map.resolve_input(name)),
+                        )
         return session
 
     @staticmethod
@@ -2333,7 +2381,7 @@ class NemoChonkModel(SessionOwner):
 
     @staticmethod
     def _vout(session, name: str) -> torch.Tensor:
-        return session.output(name).detach().clone()
+        return session.output(name).detach()
 
     def _verify_prefix_keys(self) -> tuple[str, ...]:
         if getattr(self, "_verify_sparse_active", False):
@@ -2545,23 +2593,20 @@ class NemoChonkModel(SessionOwner):
         current_len = np.array([s], dtype=np.int32)
         past_len = np.array([dsa_past], dtype=np.int32)
 
-        def set_common(session) -> None:
-            self._vset(session, "current_len", current_len)
-            self._vset(session, "linear_mask", linear_mask)
+        control_owner = self._verify_control_owner
+        if control_owner is not None:
+            self._vset(control_owner, "current_len", current_len)
+            self._vset(control_owner, "linear_mask", linear_mask)
+            if control_owner.has_input("past_len"):
+                self._vset(control_owner, "past_len", past_len)
 
         prefix_entries = self._verify_prefix_entries()
         first_key, first = prefix_entries[0]
         self._vset(first, "streams", streams)
-        if first.has_input("past_len"):
-            self._vset(first, "past_len", past_len)
-        set_common(first)
         self._vrun(first)
         vpre = first
         for key, session in prefix_entries[1:]:
             self._valias(session, "streams", vpre, "streams")
-            if session.has_input("past_len"):
-                self._vset(session, "past_len", past_len)
-            set_common(session)
             self._vrun(session)
             vpre = session
         capture_taps = bool(self.dflash_available and any(session.has_output("tap_0") for _, session in prefix_entries))
@@ -2582,7 +2627,6 @@ class NemoChonkModel(SessionOwner):
 
         vt33_pre = sessions["vt33_pre"]
         self._valias(vt33_pre, "streams", vpre, "streams")
-        set_common(vt33_pre)
         self._vrun(vt33_pre)
         combined = route_from(vt33_pre, 33)
 
@@ -2590,7 +2634,6 @@ class NemoChonkModel(SessionOwner):
         self._valias(vt33_post, "streams", vt33_pre, "streams")
         self._valias(vt33_post, "shared", vt33_pre, "shared")
         self._vset(vt33_post, "latent", combined)
-        set_common(vt33_post)
         self._vrun(vt33_post)
         combined = route_from(vt33_post, 34)
 
@@ -2598,8 +2641,6 @@ class NemoChonkModel(SessionOwner):
         self._valias(vt34_post, "streams", vt33_post, "streams")
         self._valias(vt34_post, "shared", vt33_post, "shared")
         self._vset(vt34_post, "latent", combined)
-        self._vset(vt34_post, "past_len", past_len)
-        set_common(vt34_post)
         self._vrun(vt34_post)
         combined = route_from(vt34_post, 36)
 
@@ -2607,7 +2648,6 @@ class NemoChonkModel(SessionOwner):
         self._valias(vt36_post, "streams", vt34_post, "streams")
         self._valias(vt36_post, "shared", vt34_post, "shared")
         self._vset(vt36_post, "latent", combined)
-        set_common(vt36_post)
         self._vrun(vt36_post)
         combined = route_from(vt36_post, 37)
 
@@ -2615,7 +2655,6 @@ class NemoChonkModel(SessionOwner):
         self._valias(head, "streams", vt36_post, "streams")
         self._valias(head, "shared", vt36_post, "shared")
         self._vset(head, "latent", combined)
-        set_common(head)
         self._vrun(head)
         argmax = self._vout(head, "argmax")
         hidden = self._vout(head, "hidden")

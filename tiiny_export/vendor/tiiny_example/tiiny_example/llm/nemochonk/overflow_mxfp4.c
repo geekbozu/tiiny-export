@@ -293,25 +293,25 @@ static void run_mx_task(int tid, int task) {
         for (int r = 0; r < W1_ROWS; ++r) {
             const uint8_t *p = w1p + (int64_t)r * W1_ROW_PACK;
             const uint8_t *sc = s1p + (int64_t)r * W1_GROUPS;
-            float sums[MX_CHUNK] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float32x4_t accs[MX_CHUNK];
+            for (int m = 0; m < n; ++m) accs[m] = vdupq_n_f32(0.0f);
             for (int g = 0; g < W1_GROUPS; ++g) {
                 uint8x16_t pv = vld1q_u8(p + g * 16);
                 uint8x16_t lo = vandq_u8(pv, vdupq_n_u8(0x0F));
                 uint8x16_t hi = vshrq_n_u8(pv, 4);
                 int8x16_t wlo = vqtbl1q_s8(lut, lo);
                 int8x16_t whi = vqtbl1q_s8(lut, hi);
-                float scale = e8m0_to_float(sc[g]) * 0.5f;
+                float scale = e8m0_to_float(sc[g]);
                 for (int m = 0; m < n; ++m) {
                     int8x16x2_t xv = vld2q_s8(xi + (int64_t)m * W1_COLS + g * 32);
                     int32x4_t acc = vdotq_s32(vdupq_n_s32(0), wlo, xv.val[0]);
                     acc = vdotq_s32(acc, whi, xv.val[1]);
-                    int32_t d = vaddvq_s32(acc);
-                    sums[m] += scale * (float)d;
+                    accs[m] = vmlaq_n_f32(accs[m], vcvtq_f32_s32(acc), scale);
                 }
             }
             float *act_row = act + r;
             for (int m = 0; m < n; ++m) {
-                float v = sums[m] * xs[m];
+                float v = vaddvq_f32(accs[m]) * 0.5f * xs[m];
                 float c = 16.0f * tanhf(v / 16.0f);
                 float outv = c > 0.0f ? c * c : 0.0f;
                 act_row[(int64_t)m * W1_ROWS] = outv;
@@ -334,24 +334,24 @@ static void run_mx_task(int tid, int task) {
         for (int r = 0; r < 768; ++r) {
             const uint8_t *p = w2p + (int64_t)r * W2_ROW_PACK;
             const uint8_t *sc = s2p + (int64_t)r * W2_GROUPS;
-            float sums[MX_CHUNK] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float32x4_t accs[MX_CHUNK];
+            for (int m = 0; m < n; ++m) accs[m] = vdupq_n_f32(0.0f);
             for (int g = 0; g < W2_GROUPS; ++g) {
                 uint8x16_t pv = vld1q_u8(p + g * 16);
                 uint8x16_t lo = vandq_u8(pv, vdupq_n_u8(0x0F));
                 uint8x16_t hi = vshrq_n_u8(pv, 4);
                 int8x16_t wlo = vqtbl1q_s8(lut, lo);
                 int8x16_t whi = vqtbl1q_s8(lut, hi);
-                float scale = e8m0_to_float(sc[g]) * 0.5f;
+                float scale = e8m0_to_float(sc[g]);
                 for (int m = 0; m < n; ++m) {
                     int8x16x2_t av = vld2q_s8(ai + (int64_t)m * W1_ROWS + g * 32);
                     int32x4_t acc = vdotq_s32(vdupq_n_s32(0), wlo, av.val[0]);
                     acc = vdotq_s32(acc, whi, av.val[1]);
-                    int32_t d = vaddvq_s32(acc);
-                    sums[m] += scale * (float)d;
+                    accs[m] = vmlaq_n_f32(accs[m], vcvtq_f32_s32(acc), scale);
                 }
             }
             for (int m = 0; m < n; ++m) {
-                mjob.out[(int64_t)(a + m) * W1_COLS + r] = sums[m] * as[m];
+                mjob.out[(int64_t)(a + m) * W1_COLS + r] = vaddvq_f32(accs[m]) * 0.5f * as[m];
             }
         }
     }
