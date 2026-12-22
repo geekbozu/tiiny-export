@@ -499,3 +499,12 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Forced 3.5 MB image-cache limit evicted cleanly (4 entries, 3,145,728 B ≤ limit); LLM weights stayed resident (`llm=True`) and vision weights uninstalled after encoding (`vision=False`).
   - OpenAI-compatible in-process HTTP smoke: `/v1/models` 200 (`nemochonk`); `/v1/chat/completions` 200, content `4`, prompt25/completion58 (reasoning55), prefill0.859 s, decode12.0 tok/s.
 - Package audit: all 66 configured HMMs/ports, manifests, and record samples match; 20 orphan mask-split files (~67 MB) remain for cleanup.
+
+### 64K context validation: cache hit exact; retrieval prompt inconclusive (2026-12-22)
+
+- 64,000-token prompt (10 scattered codes, targeted vault-7 question), exact runtime:
+  - prefill **1,309.82 s (48.86 tok/s)**, total wall 1,401.89 s including cold weight load/decode; decode **4.66 tok/s** at 64K.
+  - repeat with context cache hit: prefill **0.182 s**, decode 54.9 s, generated tokens **bit-identical** (`hit_tokens_equal True`, `hit_text_equal True`).
+  - Peak RSS 25.7 GB, matching the transient weight-install peak observed earlier (process drops to ~7–9 GB steady state), not a context-dependent leak.
+  - Retrieval check was inconclusive: 256 generated tokens were all reasoning tokens and ended in a repeated `3068` loop with empty final text; the prompt/format did not reach a final answer within the limit. Prior working needle format used the `"Important note: ... Question: ... Reply with only..."` phrasing with a short 32-token budget, so a retrieval rerun should use that format (or reasoning disabled) rather than the archive-record/list format.
+  - Validated full 64K prefill/cache mechanics and the `_64k` scan bucket end-to-end; **not** validated retrieval at 64K yet.
