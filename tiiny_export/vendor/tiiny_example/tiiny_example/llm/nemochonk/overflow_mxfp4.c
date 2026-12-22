@@ -1,5 +1,12 @@
-/* CPU MXFP4 overflow expert kernel (source packed MXFP4, lossless weights). */
-#define _GNU_SOURCE
+/* CPU MXFP4 overflow expert kernel (source packed MXFP4, lossless weights).
+ *
+ * Device build:
+ *   gcc -O3 -march=armv9-a+sve2+i8mm+bf16 -shared -fPIC \
+ *       -o liboverflow_mxfp4.so overflow_mxfp4.c
+ *
+ * Single-row (decode) tasks use the packed SDOT path; multi-row prefill tasks
+ * use paired I8MM SMMLA with up to 16 rows per weight pass.
+ */#define _GNU_SOURCE
 #include <stdint.h>
 #include <arm_neon.h>
 #include <math.h>
@@ -11,7 +18,8 @@
 #ifndef NW
 #define NW 7
 #endif
-#define MX_CHUNK 4
+#define MX_CHUNK 16
+#define MX_PAIRS 8
 #define W1_ROWS 4096
 #define W1_COLS 768
 #define W1_PACK 1572864u
@@ -48,6 +56,8 @@ static int8_t w_ai[NW + 1][MX_CHUNK * W1_ROWS];
 static float w_act[NW + 1][MX_CHUNK * W1_ROWS];
 static float w_xs[NW + 1][MX_CHUNK];
 static float w_as[NW + 1][MX_CHUNK];
+static int8_t w_xib[NW + 1][MX_PAIRS * 96 * 16];
+static int8_t w_aib[NW + 1][MX_PAIRS * 512 * 16];
 
 static inline float e8m0_to_float(uint8_t e) {
     return e8m0_table[e];
@@ -60,7 +70,7 @@ static inline int32x4_t mx_group(const uint8_t *p, int8x16_t xe, int8x16_t xo, i
     return vdotq_s32(vdotq_s32(vdupq_n_s32(0), wl, xe), wh, xo);
 }
 
-static void run_mx_task(int tid, int task) {
+static void run_mx_task_scalar(int tid, int task) {
     const int start = mjob.task_offsets[task];
     const int end = mjob.task_offsets[task + 1];
     const uint8_t *rec = (const uint8_t *)(uintptr_t)mjob.recs[task];
@@ -357,11 +367,212 @@ static void run_mx_task(int tid, int task) {
     }
 }
 
+
+static void pack_blocked(int8_t *dst, const int8_t *src, int cols, int nrows, int npairs, int blocks) {
+    for (int p = 0; p < npairs; ++p) {
+        int r0 = p * 2 < nrows ? p * 2 : nrows - 1;
+        int r1 = p * 2 + 1 < nrows ? p * 2 + 1 : r0;
+        for (int b = 0; b < blocks; ++b) {
+            int8_t *d = dst + ((int64_t)p * blocks + b) * 16;
+            memcpy(d, src + (int64_t)r0 * cols + b * 8, 8);
+            memcpy(d + 8, src + (int64_t)r1 * cols + b * 8, 8);
+        }
+    }
+}
+
+static inline float act_tanh_sq(float v) {
+    float c = 16.0f * tanhf(v / 16.0f);
+    return c > 0.0f ? c * c : 0.0f;
+}
+
+static inline void decode_pair_group(const uint8_t *p0, const uint8_t *p1, int8x16_t lut,
+                                     int8x16_t *a0, int8x16_t *a1, int8x16_t *a2, int8x16_t *a3) {
+    uint8x16_t v0 = vld1q_u8(p0), v1 = vld1q_u8(p1);
+    uint8x16_t m = vdupq_n_u8(0x0F);
+    int8x16_t l0 = vqtbl1q_s8(lut, vandq_u8(v0, m));
+    int8x16_t h0 = vqtbl1q_s8(lut, vshrq_n_u8(v0, 4));
+    int8x16_t l1 = vqtbl1q_s8(lut, vandq_u8(v1, m));
+    int8x16_t h1 = vqtbl1q_s8(lut, vshrq_n_u8(v1, 4));
+    int8x16_t s0a = vzip1q_s8(l0, h0), s0b = vzip2q_s8(l0, h0);
+    int8x16_t s1a = vzip1q_s8(l1, h1), s1b = vzip2q_s8(l1, h1);
+    *a0 = vcombine_s8(vget_low_s8(s0a), vget_low_s8(s1a));
+    *a1 = vcombine_s8(vget_high_s8(s0a), vget_high_s8(s1a));
+    *a2 = vcombine_s8(vget_low_s8(s0b), vget_low_s8(s1b));
+    *a3 = vcombine_s8(vget_high_s8(s0b), vget_high_s8(s1b));
+}
+
+#define DEFINE_RUN_CHUNK(NP) \
+static void run_chunk_##NP( \
+    const uint8_t *rec, int a, int n, \
+    int8_t *xi, int8_t *ai, int8_t *xib, int8_t *aib, float *act, float *xs, float *as) { \
+    const uint8_t *w1p = rec; \
+    const uint8_t *w2p = rec + W1_PACK; \
+    const uint8_t *s1p = rec + S1_OFF; \
+    const uint8_t *s2p = rec + S2_OFF; \
+    const int8x16_t lut = vld1q_s8(fp4_lut); \
+    const int npairs = NP; \
+    for (int m = 0; m < n; ++m) { \
+        const float *x = mjob.latent + (int64_t)mjob.row_ids[a + m] * W1_COLS; \
+        float xmax = 0.0f; \
+        for (int i = 0; i < W1_COLS; ++i) { \
+            float v = fabsf(x[i]); \
+            if (v > xmax) xmax = v; \
+        } \
+        float xscale = xmax > 1e-12f ? xmax / 127.0f : 1.0f; \
+        xs[m] = xscale; \
+        float inv = 1.0f / xscale; \
+        int8_t *xim = xi + (int64_t)m * W1_COLS; \
+        for (int i = 0; i < W1_COLS; ++i) { \
+            float v = rintf(x[i] * inv); \
+            if (v > 127.0f) v = 127.0f; \
+            if (v < -127.0f) v = -127.0f; \
+            xim[i] = (int8_t)v; \
+        } \
+    } \
+    pack_blocked(xib, xi, W1_COLS, n, npairs, 96); \
+    float amax[MX_CHUNK]; \
+    for (int m = 0; m < n; ++m) amax[m] = 0.0f; \
+    for (int rp = 0; rp < 2048; ++rp) { \
+        const uint8_t *w0 = w1p + (int64_t)(rp * 2) * W1_ROW_PACK; \
+        const uint8_t *w1r = w0 + W1_ROW_PACK; \
+        const uint8_t *sp0 = s1p + (int64_t)(rp * 2) * W1_GROUPS; \
+        const uint8_t *sp1 = sp0 + W1_GROUPS; \
+        float32x4_t acc[NP]; \
+        for (int p = 0; p < NP; ++p) acc[p] = vdupq_n_f32(0.0f); \
+        for (int g = 0; g < 24; ++g) { \
+            int bx = g * 4; \
+            int8x16_t A0, A1, A2, A3; \
+            decode_pair_group(w0 + g * 16, w1r + g * 16, lut, &A0, &A1, &A2, &A3); \
+            float sc0 = e8m0_table[sp0[g]]; \
+            float sc1 = e8m0_table[sp1[g]]; \
+            float svf[4] = {sc0, sc0, sc1, sc1}; \
+            float32x4_t sv = vld1q_f32(svf); \
+            for (int p = 0; p < NP; ++p) { \
+                const int8_t *bp = xib + (int64_t)p * 96 * 16 + bx * 16; \
+                int32x4_t d = vdupq_n_s32(0); \
+                d = vmmlaq_s32(d, A0, vld1q_s8(bp + 0)); \
+                d = vmmlaq_s32(d, A1, vld1q_s8(bp + 16)); \
+                d = vmmlaq_s32(d, A2, vld1q_s8(bp + 32)); \
+                d = vmmlaq_s32(d, A3, vld1q_s8(bp + 48)); \
+                acc[p] = vmlaq_f32(acc[p], vcvtq_f32_s32(d), sv); \
+            } \
+        } \
+        int r0 = rp * 2, r1 = r0 + 1; \
+        for (int p = 0; p < NP; ++p) { \
+            float ov[4]; vst1q_f32(ov, acc[p]); \
+            for (int c = 0; c < 2; ++c) { \
+                int m = p * 2 + c; \
+                if (m >= n) continue; \
+                float v0 = ov[c] * 0.5f * xs[m]; \
+                float v1 = ov[2 + c] * 0.5f * xs[m]; \
+                float out0 = act_tanh_sq(v0); \
+                float out1 = act_tanh_sq(v1); \
+                act[(int64_t)m * W1_ROWS + r0] = out0; \
+                act[(int64_t)m * W1_ROWS + r1] = out1; \
+                if (out0 > amax[m]) amax[m] = out0; \
+                if (out1 > amax[m]) amax[m] = out1; \
+            } \
+        } \
+    } \
+    for (int m = 0; m < n; ++m) { \
+        float ascale = amax[m] > 1e-12f ? amax[m] / 127.0f : 1.0f; \
+        as[m] = ascale; \
+        float inv = 1.0f / ascale; \
+        const float *actm = act + (int64_t)m * W1_ROWS; \
+        int8_t *aim = ai + (int64_t)m * W1_ROWS; \
+        for (int i = 0; i < W1_ROWS; ++i) { \
+            float v = rintf(actm[i] * inv); \
+            if (v > 127.0f) v = 127.0f; \
+            if (v < -127.0f) v = -127.0f; \
+            aim[i] = (int8_t)v; \
+        } \
+    } \
+    pack_blocked(aib, ai, W1_ROWS, n, npairs, 512); \
+    for (int rp = 0; rp < 384; ++rp) { \
+        const uint8_t *w0 = w2p + (int64_t)(rp * 2) * W2_ROW_PACK; \
+        const uint8_t *w1r = w0 + W2_ROW_PACK; \
+        const uint8_t *sp0 = s2p + (int64_t)(rp * 2) * W2_GROUPS; \
+        const uint8_t *sp1 = sp0 + W2_GROUPS; \
+        float32x4_t acc[NP]; \
+        for (int p = 0; p < NP; ++p) acc[p] = vdupq_n_f32(0.0f); \
+        for (int g = 0; g < 128; ++g) { \
+            int bx = g * 4; \
+            int8x16_t A0, A1, A2, A3; \
+            decode_pair_group(w0 + g * 16, w1r + g * 16, lut, &A0, &A1, &A2, &A3); \
+            float sc0 = e8m0_table[sp0[g]]; \
+            float sc1 = e8m0_table[sp1[g]]; \
+            float svf[4] = {sc0, sc0, sc1, sc1}; \
+            float32x4_t sv = vld1q_f32(svf); \
+            for (int p = 0; p < NP; ++p) { \
+                const int8_t *bp = aib + (int64_t)p * 512 * 16 + bx * 16; \
+                int32x4_t d = vdupq_n_s32(0); \
+                d = vmmlaq_s32(d, A0, vld1q_s8(bp + 0)); \
+                d = vmmlaq_s32(d, A1, vld1q_s8(bp + 16)); \
+                d = vmmlaq_s32(d, A2, vld1q_s8(bp + 32)); \
+                d = vmmlaq_s32(d, A3, vld1q_s8(bp + 48)); \
+                acc[p] = vmlaq_f32(acc[p], vcvtq_f32_s32(d), sv); \
+            } \
+        } \
+        int r0 = rp * 2, r1 = r0 + 1; \
+        for (int p = 0; p < NP; ++p) { \
+            float ov[4]; vst1q_f32(ov, acc[p]); \
+            for (int c = 0; c < 2; ++c) { \
+                int m = p * 2 + c; \
+                if (m >= n) continue; \
+                float asc = 0.5f * as[m]; \
+                mjob.out[(int64_t)(a + m) * W1_COLS + r0] = ov[c] * asc; \
+                mjob.out[(int64_t)(a + m) * W1_COLS + r1] = ov[2 + c] * asc; \
+            } \
+        } \
+    } \
+}
+
+DEFINE_RUN_CHUNK(1)
+DEFINE_RUN_CHUNK(2)
+DEFINE_RUN_CHUNK(3)
+DEFINE_RUN_CHUNK(4)
+DEFINE_RUN_CHUNK(5)
+DEFINE_RUN_CHUNK(6)
+DEFINE_RUN_CHUNK(7)
+DEFINE_RUN_CHUNK(8)
+
+static void run_mx_task_smm(int tid, int task) {
+    const int start = mjob.task_offsets[task];
+    const int end = mjob.task_offsets[task + 1];
+    const uint8_t *rec = (const uint8_t *)(uintptr_t)mjob.recs[task];
+    int8_t *xi = w_xi[tid];
+    int8_t *ai = w_ai[tid];
+    int8_t *xib = w_xib[tid];
+    int8_t *aib = w_aib[tid];
+    float *act = w_act[tid];
+    float *xs = w_xs[tid];
+    float *as = w_as[tid];
+    for (int a = start; a < end; a += MX_CHUNK) {
+        int n = end - a;
+        if (n > MX_CHUNK) n = MX_CHUNK;
+        int np = (n + 1) >> 1;
+        switch (np) {
+            case 1: run_chunk_1(rec, a, n, xi, ai, xib, aib, act, xs, as); break;
+            case 2: run_chunk_2(rec, a, n, xi, ai, xib, aib, act, xs, as); break;
+            case 3: run_chunk_3(rec, a, n, xi, ai, xib, aib, act, xs, as); break;
+            case 4: run_chunk_4(rec, a, n, xi, ai, xib, aib, act, xs, as); break;
+            case 5: run_chunk_5(rec, a, n, xi, ai, xib, aib, act, xs, as); break;
+            case 6: run_chunk_6(rec, a, n, xi, ai, xib, aib, act, xs, as); break;
+            case 7: run_chunk_7(rec, a, n, xi, ai, xib, aib, act, xs, as); break;
+            default: run_chunk_8(rec, a, n, xi, ai, xib, aib, act, xs, as); break;
+        }
+    }
+}
+
 static void multi_worker(int tid) {
     for (;;) {
         int task = atomic_fetch_add_explicit(&mjob.next, 1, memory_order_relaxed);
         if (task >= mjob.ntasks) break;
-        run_mx_task(tid, task);
+        {
+            int rows = mjob.task_offsets[task + 1] - mjob.task_offsets[task];
+            if (rows <= 1) run_mx_task_scalar(tid, task);
+            else run_mx_task_smm(tid, task);
+        }
     }
 }
 
