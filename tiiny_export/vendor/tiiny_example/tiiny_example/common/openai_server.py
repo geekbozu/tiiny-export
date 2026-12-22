@@ -265,6 +265,7 @@ def make_handler(
     default_reasoning_effort: str = "high",
     http_server_version: str = "tiiny-example/1",
     context_length: int | None = None,
+    default_max_tokens: int = 128,
 ):
     n_ctx = context_length if context_length is not None else getattr(model, "context_length", None)
     reasoning_enabled = reasoning_token_ids is not None
@@ -346,7 +347,9 @@ def make_handler(
                     seed=request.get("seed"),
                     min_p=float(request.get("min_p", default_min_p)),
                 )
-                max_tokens = int(request.get("max_tokens", request.get("max_completion_tokens", 128)))
+                max_tokens = int(
+                    request.get("max_tokens", request.get("max_completion_tokens", default_max_tokens))
+                )
                 if max_tokens < 1:
                     raise ValueError("max_tokens must be positive")
                 request_model = request.get("model", model_name)

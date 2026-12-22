@@ -2709,7 +2709,7 @@ class NemoChonkModel(SessionOwner):
         prompt: str | None = None,
         *,
         input_ids: list[int] | torch.Tensor | None = None,
-        max_new_tokens: int = 32,
+        max_new_tokens: int = 16384,
         temperature: float = 0.0,
         seed: int | None = None,
     ) -> tuple[str, dict[str, Any]]:
@@ -3712,7 +3712,7 @@ class NemoChonkModel(SessionOwner):
         *,
         input_ids: list[int] | torch.Tensor | None = None,
         image: Image.Image | None = None,
-        max_new_tokens: int = 32,
+        max_new_tokens: int = 16384,
         temperature: float = 1.0,
         top_p: float = 1.0,
         top_k: int = 0,
@@ -4084,7 +4084,7 @@ class NemoChonkModel(SessionOwner):
     def generate_messages(
         self,
         messages: list[dict[str, Any]],
-        max_new_tokens: int = 128,
+        max_new_tokens: int = 16384,
         *,
         sampling: SamplingParams | None = None,
         on_token: Any | None = None,

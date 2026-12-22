@@ -16,6 +16,7 @@ _HANDLER_KWARGS = {
     "reasoning_token_ids": (34, 35),
     "default_reasoning_effort": "high",
     "http_server_version": "tiiny-nemochonk/1",
+    "default_max_tokens": 16384,
 }
 
 
