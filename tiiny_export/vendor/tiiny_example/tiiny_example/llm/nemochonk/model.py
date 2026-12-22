@@ -46,6 +46,14 @@ class NemoChonkModel(SessionOwner):
         with self.loading_sessions(weight_manager):
             self._load_package(Path(model_dir).expanduser().resolve(), load_start)
 
+    def close(self) -> None:
+        self._wait_context_snapshots()
+        executor = self._snapshot_executor
+        self._snapshot_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
+        super().close()
+
     def _load_package(self, root: Path, load_start: float) -> None:
         self.model_dir = root
         self.config = config = json.loads((root / "config.json").read_text(encoding="utf-8"))
@@ -146,6 +154,8 @@ class NemoChonkModel(SessionOwner):
             64 * 1024 * 1024,
             int(float(os.environ.get("NEMOCHONK_CONTEXT_CACHE_GB", "8.0")) * (1 << 30)),
         )
+        self._snapshot_executor: ThreadPoolExecutor | None = None
+        self._pending_snapshots: list[tuple[Any, bytes]] = []
         self._image_cache: OrderedDict[bytes, torch.Tensor] = OrderedDict()
         self._image_cache_bytes = 0
         self._image_cache_limit = int(
@@ -424,6 +434,7 @@ class NemoChonkModel(SessionOwner):
         return package
 
     def _close_llm_sessions(self) -> None:
+        self._wait_context_snapshots()
         for session in list(self._session_cache.values()) + list(self._mtp_sessions.values()):
             session.close()
         for session in list(self._prefill_sessions.values()) + list(self._verify_sessions.values()):
@@ -738,6 +749,7 @@ class NemoChonkModel(SessionOwner):
         return {name: result[name] for name in outputs}
 
     def _reset_caches(self) -> None:
+        self._wait_context_snapshots()
         if self._spec_plain_bound:
             # Plain decode sessions alias verify state buffers after a DFlash
             # fallback; close both sets before freeing either allocation.
@@ -1342,7 +1354,10 @@ class NemoChonkModel(SessionOwner):
                     hidden_parts,
                     final["logits"],
                     salt=cache_salt,
-                    kv=self._snapshot_prefix_kv(past) if not self._disable_prefix_cache else {},
+                    kv=None,
+                    kv_future=(
+                        self._submit_kv_snapshot(past) if not self._disable_prefix_cache else None
+                    ),
                 )
         self.position = total
         self.dsa_position = dsa_past
@@ -1361,6 +1376,59 @@ class NemoChonkModel(SessionOwner):
             h.update(salt)
         h.update(np.asarray(token_ids, dtype=np.int32).tobytes())
         return h.digest()
+
+    @staticmethod
+    def _pin_snapshot_thread() -> None:
+        try:
+            os.sched_setaffinity(0, {1})
+        except OSError:
+            pass
+
+    def _submit_kv_snapshot(self, length: int):
+        if self._snapshot_executor is None:
+            self._snapshot_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="nemo-ctx-snapshot",
+                initializer=self._pin_snapshot_thread,
+            )
+        return self._snapshot_executor.submit(self._snapshot_prefix_kv, length)
+
+    def _attach_snapshot(self, digest: bytes, future, kv: dict[str, np.ndarray]) -> None:
+        entry = self._prefix_cache.get(digest)
+        if entry is None or entry.get("kv_future") is not future:
+            return
+        old_size = int(entry.get("bytes", 0))
+        entry["kv"] = kv
+        entry.pop("kv_future", None)
+        new_size = sum(getattr(v, "nbytes", 0) for v in entry["saved"].values())
+        new_size += sum(v.nbytes for v in kv.values())
+        new_size += entry["hidden"].nbytes + entry["logits"].nbytes
+        entry["bytes"] = new_size
+        self._prefix_cache_bytes += new_size - old_size
+        while self._prefix_cache and self._prefix_cache_bytes > self._prefix_cache_limit:
+            _, evicted = self._prefix_cache.popitem(last=False)
+            self._prefix_cache_bytes -= int(evicted.get("bytes", 0))
+
+    def _complete_snapshot_entry(self, digest: bytes, entry: dict[str, Any]) -> None:
+        future = entry.get("kv_future")
+        if future is None:
+            return
+        kv = future.result()
+        self._pending_snapshots = [
+            (pending, d) for pending, d in self._pending_snapshots if pending is not future
+        ]
+        self._attach_snapshot(digest, future, kv)
+
+    def _wait_context_snapshots(self) -> None:
+        pending = list(self._pending_snapshots)
+        self._pending_snapshots = []
+        for future, digest in pending:
+            try:
+                kv = future.result()
+            except Exception as exc:  # noqa: BLE001 - cache is best effort
+                logger.warning("context snapshot failed: %s", exc)
+                kv = {}
+            self._attach_snapshot(digest, future, kv)
 
     def _snapshot_prefix_kv(self, length: int) -> dict[str, np.ndarray]:
         snapshots: dict[str, np.ndarray] = {}
@@ -1404,7 +1472,12 @@ class NemoChonkModel(SessionOwner):
                 continue
             digest = self._prefix_digest(token_ids[:length], salt)
             entry = self._prefix_cache.get(digest)
-            if entry is not None and int(entry["length"]) == length and entry.get("kv"):
+            if entry is not None and int(entry["length"]) == length and (
+                entry.get("kv") or entry.get("kv_future")
+            ):
+                self._complete_snapshot_entry(digest, entry)
+                if not entry.get("kv"):
+                    continue
                 self._prefix_cache.move_to_end(digest)
                 return entry
         return None
@@ -1419,6 +1492,7 @@ class NemoChonkModel(SessionOwner):
         *,
         salt: bytes = b"",
         kv: dict[str, np.ndarray] | None = None,
+        kv_future: Any | None = None,
     ) -> None:
         if self._disable_prefix_cache:
             return
@@ -1438,8 +1512,13 @@ class NemoChonkModel(SessionOwner):
             "logits": logits_np,
             "argmax": argmax,
         }
+        if kv_future is not None:
+            entry["kv_future"] = kv_future
+            self._pending_snapshots.append((kv_future, digest))
         size = sum(getattr(v, "nbytes", 0) for v in entry["saved"].values())
         size += sum(v.nbytes for v in kv.values())
+        if kv_future is not None:
+            size += length * 10240
         size += hidden.nbytes + logits_np.nbytes
         if digest in self._prefix_cache:
             self._prefix_cache_bytes -= int(self._prefix_cache[digest].get("bytes", 0))
