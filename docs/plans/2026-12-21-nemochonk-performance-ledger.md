@@ -482,3 +482,20 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Alternate 2,499-token prompt: tokens `[34,1073,2731,14852]` exact and last hidden tensor bit-identical to old path (`maxdiff 0.0`).
   - Context cache store/hit rechecked on a 435-token prompt: first prefill 2.65 s, cache-hit prefill 0.041 s, generated tokens identical (`[34,1073,9420,14852]`); fixed cache snapshot to store full logits (not argmax) from the last head.
 - A further scattered-selection experiment for reference: batching sparse prefill chunks to sequence128 improves one-block MoE per-64-token cost **21.67 -> 14.39 ms (1.51×)** and proves per-batch arithmetic is not exact (routed MoE output differs on one row, maxdiff 0.002197; GDP attention/router/shared exact). Rejected for the exact path: exact weight reuse across chunks would require a custom MoE kernel preserving per-chunk tile arithmetic. Forcing single-row CPU tasks through SMMLA was also slower (44.16 vs 39.07 ms per 64-token sparse call) and rejected.
+
+### Long-context validation + cache/vision/serving hardening (2026-12-22)
+
+- 40K many-needle test (39,984-token prompt, 10 digit codes at 10 depths; exact runtime):
+  - prefill **766.89 s (52.1 tok/s)**, total wall 858.1 s, decode **4.68 tok/s** at ~40K context (generated 256 tokens; hit max_new_tokens=256).
+  - No needle code appeared in the 256-token output; generation ended exactly at the token limit in a repetitive numbered sequence, so the test was truncated before a final answer rather than proving retrieval failure. Peak process RSS ~9.2 GB; no OOM during 4k→16k→64k scan-bucket transitions.
+  - Cost per sparse chunk rises materially once the 64K scan bucket is used; 40K prefill is dominated by 64K-scan chunks (~1.6 s/chunk late vs ~0.75 s at 4K).
+- Cache hardening (`5f51fe7`):
+  - Failed KV snapshots now drop the cache entry during both lookup and wait; cache lookup marks the accessed entry MRU before attaching so it cannot evict itself.
+  - Unit tests `tests/test_nemochonk_cache.py`: 5 tests covering snapshot failure cleanup, pending reservation/eviction, LRU ordering, oversized snapshots, and partial-prefix/salt lookup (suite 31 passed, 5 skipped).
+  - Device cache checks: 406-token cold prefill 2.663 s; exact cache hit prefill **0.055 s**, tokens/text identical; 410-token prompt extending the cached 406-token prefix via cached-prefix restore had prefill0.514 s and matched cold full prefill tokens/text (`b_prefix_eq True`); two cache entries accounted at ~21.6 MB each; pending snapshots attached cleanly.
+- Vision/cache/serving combined device run:
+  - OCR portrait `CODE 77` and wide `ALPHA 42` passed; OCR long-number image returned `481516234` (one trailing digit dropped, consistent with prior vision behavior) and alt-question with max160 hit the token limit with empty final content.
+  - Image cache hit: same image+prompt repeat prefill **0.041 s**, token/text identical; 3 image embeddings cached at 786,432 B each.
+  - Forced 3.5 MB image-cache limit evicted cleanly (4 entries, 3,145,728 B ≤ limit); LLM weights stayed resident (`llm=True`) and vision weights uninstalled after encoding (`vision=False`).
+  - OpenAI-compatible in-process HTTP smoke: `/v1/models` 200 (`nemochonk`); `/v1/chat/completions` 200, content `4`, prompt25/completion58 (reasoning55), prefill0.859 s, decode12.0 tok/s.
+- Package audit: all 66 configured HMMs/ports, manifests, and record samples match; 20 orphan mask-split files (~67 MB) remain for cleanup.
