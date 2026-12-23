@@ -2446,6 +2446,14 @@ class NemoChonkModel(SessionOwner):
             sparse_key = self._sparse_graph_key("cpre_sparse", self.dsa_position + 1)
             if sparse_key in self.llm_graphs:
                 self._activate_sparse_decode(sparse_key, "cpre")
+                # Tagged sparse decode keys skip past_len in _run, so publish the
+                # shared past_len buffer through the untagged cpre owner (whose
+                # physical input port aliases it).
+                owner = self._llm("cpre")
+                owner.model.set_input(
+                    owner.port_map.resolve_input("past_len"),
+                    np.ascontiguousarray(past_len.detach().numpy()),
+                )
                 run_key = sparse_key
         return self._run_stateful(run_key, inputs, ("streams",))["streams"]
 
