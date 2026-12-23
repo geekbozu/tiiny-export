@@ -521,3 +521,9 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - 4K all10 ask vault-10: **2718281828** ✅
   - 8K all10 ask vault-7: **1357924680** ✅ (prefill103.23s)
 - 64K retrieval recheck launched with the fixed runtime.
+
+### Delivery hardening: DSA state position + dead exporter cleanup (2026-12-23)
+
+- Reviewer P2 fixed in `_run_stateful`: manual DSA cache slice writes now use `self.dsa_position` instead of `self.position` (matches DSA cache geometry); inert for current fused graphs but covered by `test_stateful_dsa_cache_write_uses_dsa_position`.
+- Removed dead DFlash exporter/config files and obsolete `tests/test_nemochonk_dflash.py` (`e6b98f1`); production package already excluded DFlash/MTP graphs. Relevant unit suite: 40 passed, 5 skipped.
+- Device runtime updated in place with the runtime DSA fixes.
