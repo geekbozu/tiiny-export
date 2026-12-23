@@ -508,3 +508,16 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Peak RSS 25.7 GB, matching the transient weight-install peak observed earlier (process drops to ~7–9 GB steady state), not a context-dependent leak.
   - Retrieval check was inconclusive: 256 generated tokens were all reasoning tokens and ended in a repeated `3068` loop with empty final text; the prompt/format did not reach a final answer within the limit. Prior working needle format used the `"Important note: ... Question: ... Reply with only..."` phrasing with a short 32-token budget, so a retrieval rerun should use that format (or reasoning disabled) rather than the archive-record/list format.
   - Validated full 64K prefill/cache mechanics and the `_64k` scan bucket end-to-end; **not** validated retrieval at 64K yet.
+
+### P0 sparse decode bug fixed: tagged sparse keys missed past_len (2026-12-23)
+
+- Symptoms: 1K dense needle retrieval passed, but 4K/8K sparse retrieval failed even for a single early needle; forced-dense 4K passed and OpenRouter/Mistral-5 reference passed the same prompts, isolating the bug to the local sparse path.
+- GLM-5.3-flash reviewer found the root cause: `_run`/`_tail_run` skipped `past_len` for keys outside `("cpre", "cpre_sparse")`, but runtime decode switches to tagged keys (`cpre_sparse_4k`, `t02_sparse_4k`, ...). The shared `past_len` device buffer therefore stayed at 0 during sparse decode, appending K/V at slot 0 and masking attention to position 0 on every step.
+- Fix (`506d962`): in `_run_chunk`, when switching to a tagged sparse decode graph, publish the current `past_len` through the untagged `cpre` owner's physical input port (which aliases the shared device buffer before the sparse graph runs). Added `tests/test_nemochonk_dsa_past_len.py`.
+- Verified with 16K generation budget:
+  - 4K single vault-7: **1357924680** ✅ (prefill35.81s, gen34)
+  - 4K single vault-1: **4815162342** ✅
+  - 4K all10 ask vault-1: **4815162342** ✅
+  - 4K all10 ask vault-10: **2718281828** ✅
+  - 8K all10 ask vault-7: **1357924680** ✅ (prefill103.23s)
+- 64K retrieval recheck launched with the fixed runtime.
