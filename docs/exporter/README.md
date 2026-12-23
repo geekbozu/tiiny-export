@@ -9,6 +9,7 @@ Start with [Exporter Development](../development.md) for the complete integratio
 | [Export Planning](planning.md) | How to split a model for deployment | Runtime/CPU/NPU boundaries, exporter choice, buckets, tiling, precision planning |
 | [Graph Optimization](optimization.md) | How to improve a correct graph | Fusion, static computation, output pruning, 64-element alignment, verification and worked cases |
 | [Export Debugging](debugging.md) | How to locate and verify a failure | Export/compile errors, numerical comparisons, cache/RoPE/mask/slice checks, quantization regressions |
+| [Iteration and Batch-Causality Runbook](iteration-runbook.md) | How to iterate graphs safely on XH2 | Three-layer verification, row-causality probes, supplied-op coupling, known failure modes and workarounds |
 | [Craft MLIR Backend](craft.md) | Native XH2 Craft backend | Native Craft compilation, component lifecycle, parameter/weight binding, diagnostic IR, precision, limits |
 
 Read a guide for its responsibility; use links for the exact Craft contract or implementation detail instead of maintaining copies of the same rules. Checklists summarize acceptance and link to the owning guide. Debugging examples show how to test a contract rather than redefining it.

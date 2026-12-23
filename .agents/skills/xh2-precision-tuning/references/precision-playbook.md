@@ -59,3 +59,30 @@ Before introducing `ActivationQuantization(bits=16)`, `HMFP(...)`, `cache_hmfp=F
 - [ ] **End-to-end ASIC failure recorded**: Named the real task metric that failed under `A8` / `HMFP8` on XH2 ASIC (not just a small raw tensor L2 diff).
 - [ ] **Minimal blast radius**: Escalated only the specific proven layer(s)/head (e.g., final projection or waveform upsampler), keeping the backbone in `A8` and KV in `HMFP8`.
 - [ ] **Measured trade-off**: Recorded ASIC latency/memory before vs after the surgical escalation.
+
+
+## 5. Source-Precision Discipline and Quantizer Tuning
+
+- **Match the source checkpoint's precision contract.** If the native model already
+  stores routed experts as MXFP4 but keeps non-expert tensors in BF16, do not uniformly
+  crush everything to SSFP4 just because the runtime supports it: keep MXFP4-derived
+  experts at SSFP4/CPU-int8, and export BF16-source attention/shared/dense/head/projection
+  linears at SSFP8. Naive SSFP4 min-max over BF16 weights loses ~10% relative weight norm
+  per matrix and can present as rare-token spelling corruption/repetition even when
+  arithmetic tests pass (e.g., LM-head rows for rare vocabulary).
+- **The LM head is high-sensitivity**: its 262K-row projection produces logits where small
+  weight noise dominates low-probability/rare-token margins. Prefer SSFP8 (or selective
+  higher precision) for the LM head and other non-expert matrices before escalating
+  activations/KV to 16-bit.
+- **Improve the offline quantizer before spending runtime memory**: per-group SSFP groups
+  (64-element) currently use absmax/min-max; MSE-optimal scale/clipping search, GPTQ-style
+  reconstruction-aware scaling, and precision allocation across tensors (4–8 bits) keep
+  the same runtime format while reducing error. Remember SSFP's symmetric signed grid has
+  no zero-point; gains must come from scale/clip allocation, error compensation, or more
+  bits, not GGUF-style offsets.
+- **FP16 cast saturation**: CPU/FP32 accumulator outputs cast to FP16 must be clamped to
+  ±65504 (XH2 SATURATE), never allowed to produce ±Inf; the latter corrupts downstream
+  residual/expert state even if `isfinite` checks later look plausible.
+- **Validation**: 4-bit requantization can flip low-margin logits on verify/draft paths;
+  check real task prompts (including rare-token spellings and open-ended prompts), not
+  just small-tensor cosine or repetitive-prompt parity.

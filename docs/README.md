@@ -9,5 +9,6 @@
 - [Contributing Documentation](contributing.md): the model-page template and maintenance rules.
 - [Exporter Development](development.md): adding exporters and validation.
 - [Exporter Engineering Guides](exporter/README.md): export planning, native Craft graphs, numerical debugging, and NPU alignment.
+- [Graph Iteration and Batch-Causality Runbook](exporter/iteration-runbook.md): mandatory XH2 causality/op-probe checklist and known failure modes before trusting batched graphs.
 
 For an export, start with Getting Started and the applicable model page. Read Architecture and Exporter Development when changing an exporter. `tiiny_export/exporters/registry.py` (or `tiiny-export --help`) is the source of truth for supported model types.
