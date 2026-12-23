@@ -12,6 +12,7 @@ Select a family page for supported model types, stages, bucket capacities, and e
 | [MiniCPM-V 4.6](minicpmv4_6.md) | `minicpmv4_6` | `llm.minicpmv4_6` | `craft` |
 | [Ministral 3](ministral3.md) | `ministral_3_3b`, `ministral_3_8b` | `llm.ministral3` | `craft` |
 | [Nemotron-H](nemotron_h.md) | `nemotron3_nano_4b` | `llm.nemotron_h` | `craft` |
+| [NemoChonk](nemochonk.md) | `nemochonk_nano_95b_a7b` | `llm.nemochonk` | `craft` + CPU MXFP4 |
 | [Qwen3](qwen3.md) | `qwen3_0.6b`, `qwen3_4b`, `qwen3_8b` | `llm.qwen3` | `craft` |
 | [Qwen3 MoE](qwen3_moe.md) | `qwen3_30b_a3b` | `llm.qwen3_moe` | `craft` |
 | [Qwen3-VL](qwen3-vl.md) | `qwen3_vl_4b`, `qwen3_vl_8b` | `llm.qwen3_vl` | `craft` |

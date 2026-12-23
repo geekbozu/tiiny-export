@@ -270,6 +270,35 @@ struct PyDeviceTensor {
         check_ok(err);
         return arr;
     }
+
+    py::array slice_numpy(size_t axis, size_t offset, size_t length) const {
+        if (!device || !slice.valid()) {
+            throw StatusError("device tensor is unbound or invalid");
+        }
+        const auto spans = compute_slice_spans(layout, axis, offset, length, slice.size_bytes);
+        const std::string dt_str = require_numpy_dtype(layout.native_dtype);
+        py::dtype dt(dt_str);
+        std::vector<py::ssize_t> dims(layout.shape.begin(), layout.shape.end());
+        dims[axis] = static_cast<py::ssize_t>(length);
+        py::array arr(dt, dims);
+        if (spans.empty()) {
+            return arr;
+        }
+        auto *base_ptr = static_cast<uint8_t *>(arr.mutable_data());
+        direct::Xh2aError err;
+        {
+            py::gil_scoped_release release;
+            for (const auto &span : spans) {
+                err = device->transfer_d2h(slice.subslice(span.device_offset, span.bytes),
+                                           base_ptr + span.host_offset, span.bytes);
+                if (!err.ok()) {
+                    break;
+                }
+            }
+        }
+        check_ok(err);
+        return arr;
+    }
 };
 
 class PyWeightManager {
@@ -1016,7 +1045,8 @@ PYBIND11_MODULE(_xh2_direct, m) {
         }))
         .def_property_readonly("info", &PyDeviceTensor::info)
         .def("buffer", &PyDeviceTensor::buffer)
-        .def("numpy", &PyDeviceTensor::numpy);
+        .def("numpy", &PyDeviceTensor::numpy)
+        .def("slice_numpy", &PyDeviceTensor::slice_numpy, py::arg("axis"), py::arg("offset"), py::arg("length"));
 
     py::class_<PyWeightManager, std::shared_ptr<PyWeightManager>>(m, "WeightManager")
         .def(py::init<int32_t>(), py::arg("device_id") = 0)

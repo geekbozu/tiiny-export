@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <span>
 #include <string>
@@ -321,6 +322,22 @@ public:
 
 private:
     friend class DeviceBuffer;
+
+    struct SuballocState {
+        bool active           = false;
+        bool failed           = false;
+        GlobalAddr raw_base{};
+        size_t raw_size       = 0;
+        uint64_t base_addr    = 0;
+        size_t capacity       = 0;
+        std::map<uint64_t, size_t> free_blocks;
+    };
+    mutable std::mutex suballoc_mutex_;
+    SuballocState ddr_suballoc_;
+
+    Xh2aError allocate_direct(MemoryPool pool, size_t size_bytes, DeviceBuffer &out_buffer);
+    Xh2aError allocate_driver_raw(MemoryPool pool, size_t size_bytes, GlobalAddr &out_addr, size_t &out_size);
+    void free_driver_raw(MemoryPool pool, GlobalAddr global_addr, size_t size_bytes) noexcept;
     void free_raw(MemoryPool pool, GlobalAddr global_addr, size_t size_bytes) noexcept;
     int pool_fd(MemoryPool pool) const noexcept;
     void close_descriptors() noexcept;

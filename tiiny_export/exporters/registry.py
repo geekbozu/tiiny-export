@@ -86,6 +86,9 @@ _EXPORTER_SPECS: dict[str, ExporterSpec] = {
         "tiiny_export.exporters.llm.qwen3_5_moe.exporter",
         transformers_require_min="5.0.0",
     ),
+    "nemochonk_nano_95b_a7b": ExporterSpec(
+        "tiiny_export.exporters.llm.nemochonk.exporter",
+    ),
     "llama_3_1_8b": ExporterSpec("tiiny_export.exporters.llm.llama.exporter"),
     "llama_3_2_1b": ExporterSpec("tiiny_export.exporters.llm.llama.exporter"),
     "llama_3_2_3b": ExporterSpec("tiiny_export.exporters.llm.llama.exporter"),

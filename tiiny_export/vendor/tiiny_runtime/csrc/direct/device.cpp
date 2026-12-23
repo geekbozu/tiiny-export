@@ -368,6 +368,13 @@ Xh2aDevice::Xh2aDevice(int32_t device_id)
 
 Xh2aDevice::~Xh2aDevice() noexcept {
     stop_dma_pool();
+    {
+        const std::lock_guard<std::mutex> lock(suballoc_mutex_);
+        if (ddr_suballoc_.active && ddr_suballoc_.raw_base.valid() && ddr_suballoc_.raw_size > 0) {
+            free_driver_raw(MemoryPool::Ddr, ddr_suballoc_.raw_base, ddr_suballoc_.raw_size);
+        }
+        ddr_suballoc_ = SuballocState{};
+    }
     close_descriptors();
 }
 
@@ -572,32 +579,9 @@ Xh2aError Xh2aDevice::query_mem_info(MemoryPool pool, MemoryPoolSnapshot &snapsh
     return {};
 }
 
-Xh2aError Xh2aDevice::allocate(MemoryPool pool, size_t size_bytes, DeviceBuffer &out_buffer) {
-    if (out_buffer.device_) {
-        return Xh2aError{
-            .category  = ErrorCategory::Allocation,
-            .reason    = ErrorReason::InvalidAllocation,
-            .device_id = device_id_,
-            .operation = "allocator.alloc",
-            .detail    = "cannot replace a live allocation",
-        };
-    }
-    const Xh2aError health_err = validate_device_healthy("allocator.alloc");
-    if (!health_err.ok()) {
-        return health_err;
-    }
-    if (size_bytes == 0) {
-        return Xh2aError{
-            .category        = ErrorCategory::Allocation,
-            .reason          = ErrorReason::InvalidAllocation,
-            .device_health   = health(),
-            .device_id       = device_id_,
-            .requested_bytes = 0,
-            .operation       = fmt::format("allocator.alloc({})", pool),
-            .detail          = "zero-byte allocation is not allowed",
-        };
-    }
-
+Xh2aError Xh2aDevice::allocate_driver_raw(MemoryPool pool, size_t size_bytes, GlobalAddr &out_addr, size_t &out_size) {
+    out_addr = {};
+    out_size = 0;
     const int descriptor = pool_fd(pool);
     if (descriptor < 0) {
         return Xh2aError{
@@ -610,7 +594,6 @@ Xh2aError Xh2aDevice::allocate(MemoryPool pool, size_t size_bytes, DeviceBuffer 
             .detail          = "memory pool is unavailable",
         };
     }
-
     Xh2aAllocRequestArg arg{.start = 0, .size = size_bytes};
     int32_t ioctl_err = 0;
     if (ioctl_with_eagain_retry(descriptor, IOCTL_ALLOC, &arg, ioctl_err) < 0) {
@@ -659,22 +642,184 @@ Xh2aError Xh2aDevice::allocate(MemoryPool pool, size_t size_bytes, DeviceBuffer 
         return error;
     }
 
-    const GlobalAddr global_addr{.value = arg.start};
+    out_addr = GlobalAddr{.value = arg.start};
+    out_size = arg.size;
+    return {};
+}
+
+Xh2aError Xh2aDevice::allocate_direct(MemoryPool pool, size_t size_bytes, DeviceBuffer &out_buffer) {
+    if (out_buffer.device_) {
+        return Xh2aError{
+            .category  = ErrorCategory::Allocation,
+            .reason    = ErrorReason::InvalidAllocation,
+            .device_id = device_id_,
+            .operation = "allocator.alloc",
+            .detail    = "cannot replace a live allocation",
+        };
+    }
+    const Xh2aError health_err = validate_device_healthy("allocator.alloc");
+    if (!health_err.ok()) {
+        return health_err;
+    }
+    if (size_bytes == 0) {
+        return Xh2aError{
+            .category        = ErrorCategory::Allocation,
+            .reason          = ErrorReason::InvalidAllocation,
+            .device_health   = health(),
+            .device_id       = device_id_,
+            .requested_bytes = 0,
+            .operation       = fmt::format("allocator.alloc({})", pool),
+            .detail          = "zero-byte allocation is not allowed",
+        };
+    }
+    GlobalAddr global_addr{};
+    size_t driver_size = 0;
+    const Xh2aError raw_err = allocate_driver_raw(pool, size_bytes, global_addr, driver_size);
+    if (!raw_err.ok()) {
+        return raw_err;
+    }
     out_buffer.device_        = shared_from_this();
     out_buffer.pool_          = pool;
     out_buffer.global_addr_   = global_addr;
     out_buffer.core_phy_addr_ = to_core_phy_addr(pool, global_addr);
-    out_buffer.size_bytes_    = arg.size;
+    out_buffer.size_bytes_    = size_bytes;
     out_buffer.health_epoch_  = health_epoch();
     {
         const std::lock_guard<std::mutex> lock(stats_mutex_);
         stats_.alloc_count += 1;
-        stats_.alloc_bytes += arg.size;
+        stats_.alloc_bytes += size_bytes;
     }
     return {};
 }
 
-void Xh2aDevice::free_raw(MemoryPool pool, GlobalAddr global_addr, size_t size_bytes) noexcept {
+Xh2aError Xh2aDevice::allocate(MemoryPool pool, size_t size_bytes, DeviceBuffer &out_buffer) {
+    if (pool != MemoryPool::Ddr) {
+        return allocate_direct(pool, size_bytes, out_buffer);
+    }
+    if (out_buffer.device_) {
+        return Xh2aError{
+            .category  = ErrorCategory::Allocation,
+            .reason    = ErrorReason::InvalidAllocation,
+            .device_id = device_id_,
+            .operation = "allocator.alloc",
+            .detail    = "cannot replace a live allocation",
+        };
+    }
+    const Xh2aError health_err = validate_device_healthy("allocator.alloc");
+    if (!health_err.ok()) {
+        return health_err;
+    }
+    if (size_bytes == 0) {
+        return Xh2aError{
+            .category        = ErrorCategory::Allocation,
+            .reason          = ErrorReason::InvalidAllocation,
+            .device_health   = health(),
+            .device_id       = device_id_,
+            .requested_bytes = 0,
+            .operation       = fmt::format("allocator.alloc({})", pool),
+            .detail          = "zero-byte allocation is not allowed",
+        };
+    }
+
+    constexpr size_t kAlign = 4096;
+    const size_t need = align_up(size_bytes, kAlign);
+    std::unique_lock<std::mutex> lock(suballoc_mutex_);
+    if (!ddr_suballoc_.active && !ddr_suballoc_.failed) {
+        MemoryPoolSnapshot snapshot{};
+        const Xh2aError info_err = query_mem_info(MemoryPool::Ddr, snapshot);
+        if (info_err.ok() && snapshot.valid && snapshot.free_bytes > 0) {
+            const size_t reserve = 4096;
+            const size_t request = snapshot.free_bytes > reserve ? snapshot.free_bytes - reserve : snapshot.free_bytes;
+            GlobalAddr raw_base{};
+            size_t raw_size = 0;
+            const Xh2aError raw_err = allocate_driver_raw(MemoryPool::Ddr, request, raw_base, raw_size);
+            if (raw_err.ok() && raw_base.valid() && raw_size > 0) {
+                const uint64_t raw_end = raw_base.value + raw_size;
+                const uint64_t base    = align_up(raw_base.value, kAlign);
+                if (base < raw_end) {
+                    ddr_suballoc_.active      = true;
+                    ddr_suballoc_.raw_base    = raw_base;
+                    ddr_suballoc_.raw_size    = raw_size;
+                    ddr_suballoc_.base_addr   = base;
+                    ddr_suballoc_.capacity    = static_cast<size_t>(raw_end - base);
+                    ddr_suballoc_.free_blocks.clear();
+                    ddr_suballoc_.free_blocks.emplace(base, ddr_suballoc_.capacity);
+                } else {
+                    free_driver_raw(MemoryPool::Ddr, raw_base, raw_size);
+                    ddr_suballoc_.failed = true;
+                }
+            } else {
+                ddr_suballoc_.failed = true;
+                XH2_LOG_WARN("xh2a.allocator.suballoc_init_failed device={} request={} reason={}", device_id_, request,
+                             raw_err.format_message());
+            }
+        } else {
+            ddr_suballoc_.failed = true;
+        }
+    }
+    if (!ddr_suballoc_.active) {
+        lock.unlock();
+        return allocate_direct(pool, size_bytes, out_buffer);
+    }
+
+    uint64_t best_start = 0;
+    size_t best_size    = 0;
+    for (const auto &[start, block_size] : ddr_suballoc_.free_blocks) {
+        if (block_size >= need && (best_size == 0 || block_size < best_size)) {
+            best_start = start;
+            best_size  = block_size;
+            if (best_size == need) {
+                break;
+            }
+        }
+    }
+    if (best_size == 0) {
+        size_t free_total = 0;
+        size_t max_contig = 0;
+        for (const auto &[start, block_size] : ddr_suballoc_.free_blocks) {
+            (void)start;
+            free_total += block_size;
+            max_contig = std::max(max_contig, block_size);
+        }
+        MemoryPoolSnapshot snapshot{
+            .start_addr           = ddr_suballoc_.base_addr,
+            .total_bytes          = ddr_suballoc_.capacity,
+            .free_bytes           = free_total,
+            .max_contiguous_bytes = max_contig,
+            .valid                = true,
+        };
+        return Xh2aError{
+            .category        = ErrorCategory::Allocation,
+            .reason          = free_total >= size_bytes ? ErrorReason::MemoryFragmented : ErrorReason::DeviceMemoryExhausted,
+            .retry           = RetryDisposition::AfterEviction,
+            .device_health   = health(),
+            .device_id       = device_id_,
+            .requested_bytes = size_bytes,
+            .operation       = fmt::format("allocator.alloc({})", pool),
+            .pool_snapshot   = snapshot,
+        };
+    }
+    auto it = ddr_suballoc_.free_blocks.find(best_start);
+    ddr_suballoc_.free_blocks.erase(it);
+    if (best_size > need) {
+        ddr_suballoc_.free_blocks.emplace(best_start + need, best_size - need);
+    }
+    const GlobalAddr global_addr{.value = best_start};
+    out_buffer.device_        = shared_from_this();
+    out_buffer.pool_          = pool;
+    out_buffer.global_addr_   = global_addr;
+    out_buffer.core_phy_addr_ = to_core_phy_addr(pool, global_addr);
+    out_buffer.size_bytes_    = size_bytes;
+    out_buffer.health_epoch_  = health_epoch();
+    {
+        const std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+        stats_.alloc_count += 1;
+        stats_.alloc_bytes += size_bytes;
+    }
+    return {};
+}
+
+void Xh2aDevice::free_driver_raw(MemoryPool pool, GlobalAddr global_addr, size_t size_bytes) noexcept {
     const int descriptor = pool_fd(pool);
     if (descriptor < 0 || !global_addr.valid() || size_bytes == 0) {
         return;
@@ -688,6 +833,43 @@ void Xh2aDevice::free_raw(MemoryPool pool, GlobalAddr global_addr, size_t size_b
     }
     const std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_.free_count += 1;
+}
+
+void Xh2aDevice::free_raw(MemoryPool pool, GlobalAddr global_addr, size_t size_bytes) noexcept {
+    if (pool == MemoryPool::Ddr) {
+        std::lock_guard<std::mutex> lock(suballoc_mutex_);
+        if (ddr_suballoc_.active && global_addr.value >= ddr_suballoc_.base_addr &&
+            global_addr.value < ddr_suballoc_.base_addr + ddr_suballoc_.capacity) {
+            const size_t block = align_up(size_bytes, 4096);
+            uint64_t start = global_addr.value;
+            size_t merged = block;
+            auto next = ddr_suballoc_.free_blocks.lower_bound(start);
+            if (next != ddr_suballoc_.free_blocks.end() && start + merged == next->first) {
+                merged += next->second;
+                ddr_suballoc_.free_blocks.erase(next);
+            }
+            auto prev = ddr_suballoc_.free_blocks.lower_bound(start);
+            if (prev != ddr_suballoc_.free_blocks.begin()) {
+                --prev;
+                if (prev->first + prev->second == start) {
+                    start = prev->first;
+                    merged += prev->second;
+                    ddr_suballoc_.free_blocks.erase(prev);
+                }
+            }
+            // Coalesce the next block after a previous merge as well.
+            auto after = ddr_suballoc_.free_blocks.lower_bound(start);
+            if (after != ddr_suballoc_.free_blocks.end() && start + merged == after->first) {
+                merged += after->second;
+                ddr_suballoc_.free_blocks.erase(after);
+            }
+            ddr_suballoc_.free_blocks.emplace(start, merged);
+            const std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+            stats_.free_count += 1;
+            return;
+        }
+    }
+    free_driver_raw(pool, global_addr, size_bytes);
 }
 
 Xh2aError Xh2aDevice::transfer_single_ioctl(uint64_t src_addr, uint64_t dst_addr, size_t size_bytes, int32_t transfer_type,
