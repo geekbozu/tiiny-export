@@ -527,3 +527,10 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
 - Reviewer P2 fixed in `_run_stateful`: manual DSA cache slice writes now use `self.dsa_position` instead of `self.position` (matches DSA cache geometry); inert for current fused graphs but covered by `test_stateful_dsa_cache_write_uses_dsa_position`.
 - Removed dead DFlash exporter/config files and obsolete `tests/test_nemochonk_dflash.py` (`e6b98f1`); production package already excluded DFlash/MTP graphs. Relevant unit suite: 40 passed, 5 skipped.
 - Device runtime updated in place with the runtime DSA fixes.
+
+### 64K retrieval passes after sparse decode fix (2026-12-23)
+
+- Fixed runtime, 16K generation budget, 10 scattered needles at 64K:
+  - Prompt 63,990 tokens; prefill **1,301.07 s**; generated **31 tokens** (25 reasoning); decode 7.41 s (4.19 tok/s).
+  - Final output `1357924680` — **correct**.
+- Re-ran >64K fallback + sparse cache-hit test (65,600 tokens) in `bg297`.
