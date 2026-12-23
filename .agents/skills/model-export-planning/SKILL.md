@@ -46,3 +46,5 @@ Design the component split, bucket/tiling strategy, weight bindings, and runtime
 
 - [Export Planning](../../../docs/exporter/planning.md) — full [Architecture Decision Tree](../../../docs/exporter/planning.md#architecture-decision-tree), [Tiling](../../../docs/exporter/planning.md#tiling), and [Export Plan Template](../../../docs/exporter/planning.md#export-plan-template).
 - [Exporter Architecture](../../../docs/exporter/architecture.md) and [Native Craft Backend](../../../docs/exporter/craft.md).
+
+- [Porting an LLM family to XH2 playbook](../../../docs/models/llm/porting-playbook.md) — decode-bandwidth ceiling, draft/sampling patterns, and porting checklist from prior porting work and the long-context runtime lessons.

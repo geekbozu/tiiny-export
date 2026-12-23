@@ -4,7 +4,7 @@ Use this guide when a `tiiny_export` exporter fails or produces wrong output.
 
 Keep stage logs, `artifacts.json`, the failing command, and model type. Do not hand-edit manifests.
 
-For Craft graph authoring and weight binding, read [Native Craft Backend](craft.md). For environment and package recovery, see [Troubleshooting](../troubleshooting.md).
+For Craft graph authoring and weight binding, read [Native Craft Backend](craft.md). For environment and package recovery, see [Troubleshooting](../troubleshooting.md). Before trusting any new `sequence_length > 1` bucket or investigating a device-only numerical mismatch, follow the [Iteration and Batch-Causality Runbook](iteration-runbook.md).
 
 ## Diagnostic Order
 
@@ -22,6 +22,7 @@ For Craft graph authoring and weight binding, read [Native Craft Backend](craft.
 | Shape mismatch | [Shape mismatch debugging](#shape-mismatch-debugging) |
 | NaN or Inf | [NaN or Inf](#nan-or-inf) and [attention state/layout checks](#attention-state-and-layout) |
 | Wrong values without NaN | [Numerical mismatch](#numerical-mismatch); for decode or position errors, check [attention state and layout](#attention-state-and-layout) |
+| CPU oracle passes, but XH2 row 0 changes when row 1 changes | [Iteration and Batch-Causality Runbook](iteration-runbook.md): probe supplied op axes (`FlashAttention` V / `GDRChunkScan`) and use row-clean explicit attention for small verify buckets |
 | Accuracy drops after quantization | [Quantization accuracy](#quantization-accuracy) |
 | Craft compile fails | [Compilation failures](#compilation-failures) |
 | Runtime artifact/config path wrong | [Top-level exporter checks](#top-level-exporter-checks) |

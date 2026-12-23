@@ -16,6 +16,7 @@ Actions:
   - Hoist static `cos`/`sin` tables, mask construction, and `arange`/`nonzero` prep out of per-step loops.
 - **Fragmented launch overhead dominates**: merge tiny adjacent static subgraphs into fewer graph launches per step.
 - **Large unavoidable `Gather`/`Scatter`**: benchmark `NPU -> host Gather/Scatter -> NPU` vs on-NPU execution on XH2 ASIC before committing to either boundary.
+- **Duplicated KV/cache session allocations**: only cache owner sessions need real cache buffers. Load other prefill/verify/sparse/MTP sessions with dummy cache input tensors (`dummy_inputs`/`dummy_all_caches`) and alias their cache ports to the owner session's device buffers via `set_runtime_input`. Explicit cache inputs (e.g., `key_cache_*`, `value_cache_*`, `indexer_key_cache_*`) may not appear in `PortMap.cache_ports`; filter the graph's `inputs` metadata to pass dummy names. Close alias-consuming sessions (prefill/verify/graphs) before closing owner sessions; otherwise the alias references keep the old owner cache allocations alive and reopening the owner after a reset can OOM.
 - Proceed to Stage 2 only once host/copy/launch overhead is no longer hiding the bottleneck.
 
 ## 2. Stage 2 — Computation Graph & Static Export Audit
@@ -62,3 +63,36 @@ Enter Stage 3 **only after Stage 1 and Stage 2 are clean**, when NPU `kernel_sec
    - Report median, mean, min, max, and spread; if variance exceeds **5%**, inspect machine load or background jobs before trusting the delta.
    - Report both `Wall` and `kernel_seconds` deltas; if they disagree, explain whether host overhead or transfers masked the kernel gain.
 4. **Confirm no silent numerical regression**: re-run golden accuracy comparison and `abs(x) >= 65504` saturation checks on XH2 ASIC after every optimization.
+
+
+## 4. Measured XH2 Decode Floors and Dead Ends (PipelinedTe)
+
+These measured XH2 facts (retained in
+[the porting playbook](../../../../docs/models/llm/porting-playbook.md)) save whole
+iterations of rediscovery:
+
+- **Decode is weight-stream/load-engine fill bound**, not MAC-bound. SSFP4 `PipelinedTe`
+  expands packed W4 to int8 in WB/SM (`load_cmd`), with a measured ceiling of roughly
+  **125–150 GB/s expanded bytes across 2 cores** (~64 B/cycle/core; packed int4 source
+  reads ~65–70 GB/s). A 3072×3072 linear is ~0.070–0.075 ms (2 cores, M=1); 4-linear
+  chains cost ~0.57 ms even when weights are shared, and M=1→M=64 adds only ~17% until
+  the compute knee near M=256.
+- **Destination-side fill dominates**: `pack_low_bits=False` (2× source bytes) costs only
+  ~10–20%; custom HDPL SM DMA (`moe_loop_load`) ~78 GB/s, slower than the load engine;
+  native int4 via-SM is ~1.6–1.65× slower; PQ2 2-bit is compiler/one-core limited and not
+  equivalent to SSFP4; pre-expanded int8 weights are slower; RVV int4 GEMV is ~4–5× slower
+  than TE. Do not chase these paths without a new destination format/fill engine.
+- **Host/readback is expensive**: device→host PyTorch copies measured ~0.4–0.6 GB/s; keep
+  KV/recurrent/draft taps and features device-resident and bind outputs directly to
+  consumer inputs instead of round-tripping via NumPy.
+- **Speculation/prefix reuse**: prompt-prefix cache reuse is only safe at whole prefill
+  bucket boundaries (e.g., 256-token chunks); partial/68-token tails are re-prefilled so
+  results stay identical. Multi-token verify buckets amortize one weight fill across
+  accepted tokens (the only way to raise tok/s on a fixed weight-stream ceiling without a
+  smaller active set or native packed-W4 destination).
+- **Large-context compile memory**: HMCC can materialize one FP16 cache type per layer in
+  host RAM during compile (e.g., ~47 GB for 44×256K caches). Check host RAM before
+  choosing context/bucket counts and keep cache ABI shapes lazy/split; never mutate golden
+  INT32/NPY inputs to force compilation.
+- **Near-tie quality checks**: 4-bit requantization can flip low-margin logits; validate
+  with real prompts and the same tokenizer/template/oracle, not only cosine or repetition.

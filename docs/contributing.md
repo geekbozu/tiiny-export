@@ -91,3 +91,18 @@ Tiiny Export's original code is licensed under [Apache-2.0](../LICENSE). When ad
 - Preserve upstream copyright notices and license texts.
 - Update the corresponding `THIRD_PARTY_NOTICES.txt` (and `project.license-files` in `pyproject.toml` if adding new license files).
 - Append a `License and Attribution` section to the model page citing the upstream repository, commit/revision, license, and local changes.
+
+## AI-Assisted Documentation
+
+AI drafting is allowed, but verify it against the code before submitting.
+
+Common failure modes: invented parameters/defaults, stale flags or API paths, padding and repeated phrasing, warnings about edge cases that do not exist, generic placeholder models/endpoints, and lossy rewrites that drop constraints, links, or examples during cleanup. Prefer direct prose; avoid filler transitions, "honestly", and repetitive em-dash constructions.
+
+Checklist:
+
+- Every parameter name, default, flag, and file path matches the source code or a verified device/service run.
+- Every command or snippet was actually run and produced the stated output; use real registry model names and endpoints rather than placeholders.
+- Every relative and external link resolves, and anchors exist.
+- Added prose follows the style above and cuts sentences that merely restate headings or visible code.
+- For edits, compare with the previous version to ensure no prerequisites, warnings, links, commands, or compatibility constraints were lost.
+- A human author has reviewed the final document.

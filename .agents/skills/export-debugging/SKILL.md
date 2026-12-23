@@ -16,6 +16,28 @@ Isolate the first failing boundary (`PyTorch HF Ref -> craft.Session -> Craft Co
 | **Tier 3 (RESTRICTED)** | ISIM simulator | **Very slow (minutes–hours)** | **FORBIDDEN** for routine iteration, regression checks, or accuracy validation when XH2 ASIC is accessible. Allowed **only** if no ASIC exists anywhere, or an ASIC hang/crash requires simulator-only macro/RV traces on a **minimal 1-op reproducer**. |
 
 Check local ASIC availability first (`/dev/xh2a_ipu*`, `hm_smi`, or `tiiny_runtime.is_device_present()`). See [Verification Ladder & ASIC Execution](references/verification-ladder.md).
+Before trusting a model after weight-format changes, also verify that the prompt
+template/token IDs and sampling settings match the reference oracle, and include
+rare-token/open-ended prompts (not only math or repetitive text): a naive W4/W8
+quantization mismatch can pass hidden/argmax parity against a self-oracle while failing
+real text quality. See [the porting playbook](../../../docs/models/llm/porting-playbook.md)
+and [xh2-precision-tuning](../xh2-precision-tuning/SKILL.md).
+
+Before writing a custom HDPL kernel or a new MoE/offload path, read the **Toolchain, HDPL, and Host Offload** section in [xh2-hardware-and-ops](../xh2-hardware-and-ops/SKILL.md): the compiler already exposes `xh2.moe_loop` (expert grouping) and built-in host offload (`--moe-offload`, `offloaded_weight_indices`, `HmirMoeLoopRuntime.h`), and the local toolchain headers/binaries are under `~/.cache/tiiny-export-toolchain/<hash>/`. Re-measuring basic latent facts (e.g. that RVV int4 GEMV is slower than TE, or that batched MoE already groups duplicate experts) wastes a full iteration; check the skill first.
+
+### Mandatory batch-causality gate
+
+Before trusting any graph/bucket with `sequence_length > 1` (prefill, verify,
+MTP prime, or draft block), run the XH2 row-causality probe in the
+[Iteration and Batch-Causality Runbook](../../../docs/exporter/iteration-runbook.md):
+hold row 0 and prefix state fixed, perturb row 1/future rows for each input
+role (Q/K/V, value/k_cumdecay, gates, routing), and require `maxdiff == 0.0`
+on row 0 and prefix states against a deterministic CPU oracle. CPU/Craft
+`Session` parity alone does not prove XH2 causal independence: `G32E8` shared
+exponents on `FlashAttention` V (`axis=2`), `GDRChunkScan` value paths, and
+`MatMul` right-operand 64-row K groups can couple future token rows. Also remember HMCC's direct-root `MoeBlock` codegen
+segfault workaround (`mul(..., 2.0)` consumer) before diagnosing a probe
+compile crash.
 
 ## Symptom Routing
 
