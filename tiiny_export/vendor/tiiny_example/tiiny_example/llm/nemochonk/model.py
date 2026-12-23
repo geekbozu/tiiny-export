@@ -1402,12 +1402,17 @@ class NemoChonkModel(SessionOwner):
                     and plan_keys(plan[idx]) != plan_keys(plan[idx - 1])
                 )
                 if boundary and (t33 < k or t34 < k or t36 < k or t37 < k or thead < k):
-                    # Let the previous scan-bucket group drain and close its
-                    # transient sessions before allocating the next bucket's
-                    # (potentially much larger) graph scratch.
+                    # Let the previous scan-bucket group drain before freeing
+                    # its sessions; the next bucket may need much larger
+                    # contiguous NPU scratch.
                     if pending:
                         wait(list(pending), return_when=FIRST_COMPLETED)
                     continue
+                if boundary:
+                    # Free every transient prefill session at a bucket switch;
+                    # saved recurrent states are restored on demand and the
+                    # coalesced scratch pool can satisfy large scan graphs.
+                    self._close_prefill_sessions()
                 prefix_data[k] = self._prefill_prefix_chunk(
                     plan[idx], token_embeds, starts[idx], starts[idx], False
                 )
