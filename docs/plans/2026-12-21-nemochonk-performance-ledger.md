@@ -534,3 +534,14 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Prompt 63,990 tokens; prefill **1,301.07 s**; generated **31 tokens** (25 reasoning); decode 7.41 s (4.19 tok/s).
   - Final output `1357924680` — **correct**.
 - Re-ran >64K fallback + sparse cache-hit test (65,600 tokens) in `bg297`.
+
+### >64K fallback memory fix and 65K validation (2026-12-23)
+
+- Immediately over the 64K boundary, prefill failed opening the untagged full-context sparse graph: requested 679 MB contiguous, free 735 MB total but only 347 MB contiguous.
+- Session-open diagnostic (`bg299`) confirmed all untagged graph sessions fit if transient prefill sessions are closed first.
+- Fix (`f6be88f` + follow-up): the pipeline now waits for all tail/head stages of the old scan bucket to finish, then closes all transient prefill sessions at every scan-bucket boundary before opening the next bucket's graph set (saved recurrent states are restored from host state).
+- 65,586-token retrieval + cache test with exact runtime:
+  - Cold prefill **1,344.07 s** (~22.4 min), generated 32 tokens (26 reasoning), output `1357924680` ✅; ~2.0 tok/s decode in the untagged full-scan path.
+  - Repeat cache hit: prefill **0.176 s**, wall 16.5 s, generated tokens/text **bit-identical** ✅.
+  - Peak RSS 27.4 GB (weight-install transient), steady ~9 GB.
+- Long-context behavior is now verified through ~65.6K tokens; full 262,144-token serving is not validated.
