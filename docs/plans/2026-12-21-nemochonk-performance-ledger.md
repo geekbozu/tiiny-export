@@ -545,3 +545,10 @@ Draft quantization and selector look correct vs expectations; low prose acceptan
   - Repeat cache hit: prefill **0.176 s**, wall 16.5 s, generated tokens/text **bit-identical** ✅.
   - Peak RSS 27.4 GB (weight-install transient), steady ~9 GB.
 - Long-context behavior is now verified through ~65.6K tokens; full 262,144-token serving is not validated.
+
+### Final acceptance after sparse fixes (2026-12-23)
+
+- 981-token code prompt (16K budget, low reasoning): prefill **1.008 s**, generated 328 tokens (216 reasoning), produced valid `def merge_sorted` code block.
+- 1K needle: prefill 2.391 s, generated 33 (27 reasoning), answer `4815162342` ✅; cache-hit repeat prefill **0.040 s**, tokens/text identical ✅.
+- OpenAI HTTP in-process smoke: `/v1/models` 200 (`nemochonk`); `/v1/chat/completions` 200, content `4`, prompt25/completion58 (reasoning55), prefill0.575 s, decode12.3 tok/s.
+- Device package/audit clean (66 HMMs, manifests/record samples intact); runtime updated in place with all DSA fixes. Full 262,144-token serving remains unvalidated (verified through 65,586 tokens).
