@@ -2390,12 +2390,12 @@ class NemoChonkModel(SessionOwner):
     ) -> dict[str, torch.Tensor]:
         result = self._run(key, inputs, outputs)
         info = self._chunk_info.get(key)
-        if info and info["dsa"] and self.position < self.context_length - 1:
+        if info and info["dsa"] and self.dsa_position < self.context_length - 1:
             session = self._llm(key)
             for i in info["dsa"]:
                 if f"key_{i}" in result:
-                    session.set_input_slice(f"key_cache_{i}", 1, self.position, result[f"key_{i}"])
-                    session.set_input_slice(f"value_cache_{i}", 1, self.position, result[f"value_{i}"])
+                    session.set_input_slice(f"key_cache_{i}", 1, self.dsa_position, result[f"key_{i}"])
+                    session.set_input_slice(f"value_cache_{i}", 1, self.dsa_position, result[f"value_{i}"])
         return result
 
     # ------------------------------------------------------------------
