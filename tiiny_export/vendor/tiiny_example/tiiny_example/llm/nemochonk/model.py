@@ -1396,6 +1396,18 @@ class NemoChonkModel(SessionOwner):
             elif pnext < n:
                 k = pnext
                 idx = lo + k
+                boundary = (
+                    k > 0
+                    and plan_keys is not None
+                    and plan_keys(plan[idx]) != plan_keys(plan[idx - 1])
+                )
+                if boundary and (t33 < k or t34 < k or t36 < k or t37 < k or thead < k):
+                    # Let the previous scan-bucket group drain and close its
+                    # transient sessions before allocating the next bucket's
+                    # (potentially much larger) graph scratch.
+                    if pending:
+                        wait(list(pending), return_when=FIRST_COMPLETED)
+                    continue
                 prefix_data[k] = self._prefill_prefix_chunk(
                     plan[idx], token_embeds, starts[idx], starts[idx], False
                 )
