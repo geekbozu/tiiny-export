@@ -1,125 +1,125 @@
-# Tiiny Model Import Package / Model Blob
+# Tiiny Model Import Package Format
 
-Self-built models are distributed to Tiiny as a **`*.tiinymodel.tar.zst`** archive (the “model blob”) or as the equivalent unpacked directory. The Tiiny model service imports the package into its model registry and launches it as a Docker container.
+Self-built models are distributed to a Tiiny as a `*.tiinymodel.tar.zst` archive (the "model blob") or as an equivalent unpacked directory. The verified reference is a TiinyOS 0.1.62 local import of Nanbeige4.3-3B; adapt identity fields for other models.
 
 ## Package layout
 
 ```text
-my-model.tiinymodel.tar.zst
+nanbeige4.3-3b-20261217.tiinymodel.tar.zst
 ├── tiiny-model.json      # first tar member, <= 4 MiB
-├── model/                # model payload: config.json, artifacts.json, weights, assets
+├── model/                # exported package: config.json, artifacts.json, weights, assets
 ├── runtime/
 │   ├── server.sh         # executable entrypoint (mode 0755)
 │   ├── tiiny_example/    # serving code (Python package)
-│   └── tiiny_runtime/    # native aarch64 runtime package if not baked into the image
+│   └── tiiny_runtime/    # native aarch64 runtime package
 └── image.tar.zst         # docker save of the thin serving image, zstd-compressed
 ```
 
-The importer also accepts an unpacked package directory with the same contents; distributing the single `.tar.zst` blob is optional for local import.
+The importer also accepts an unpacked package directory with these contents, as verified by the Nanbeige import. `model/` is bind-mounted at `/model` inside the container; `runtime/` is bind-mounted at `/runtime`.
 
-`tiiny-model.json` example:
+## Manifest: `tiiny-model.json`
+
+`tiiny-model.json` must be the first tar member and at most 4 MiB. Verified Nanbeige example:
 
 ```json
 {
   "schema_version": 1,
-  "model_id": "owner/MyModel-Name",
+  "model_id": "geekboy/Nanbeige4.3-3B",
   "type": "Text Generation",
-  "display_name": "MyModel Name",
-  "description": "Short description.",
+  "display_name": "Nanbeige4.3-3B",
+  "description": "Nanbeige4.3-3B Q4_K_M with DFlash2 speculative decoding on the XH2 NPU.",
   "input": "Text",
   "output": "Text",
-  "params": "7B",
+  "params": "3B",
   "capabilities": ["main"],
   "container_port": 8080,
   "load_time": 120,
   "npu_usage": 20,
-  "version": 20261223
+  "version": 20261217
 }
 ```
 
-- Use `type: "Image-Text-to-Text"` for text+image input models.
-- `npu_usage` (or `npu_mb`) reserves NPU memory; the inspect step warns if it is wrong, and changing it later requires delete + re-import.
-- `tiiny-model.json` must be the first tar member and no larger than 4 MiB.
+- Use `type: "Image-Text-to-Text"` for text and image input models.
+- `npu_usage` (or `npu_mb`) reserves NPU memory. An incorrect value reserves the wrong share, and changing it later requires deleting and re-importing the model.
+- `load_time` in the example was a placeholder; the measured launch-to-ready time was about 7 seconds.
 
-`model/` is the exported runtime package (`config.json`, `artifacts.json`, weight manifests/bin, tokenizer/lookup assets, CPU overflow assets if any). It is bind-mounted into the container as `/model`.
+## Runtime entrypoint
 
-`runtime/` is bind-mounted at `/runtime`. `server.sh` typically looks like:
+`runtime/server.sh` must be executable and start the server on `container_port`:
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 export PYTHONPATH=/runtime
-exec python -m tiiny_example.llm.myfamily.serve \
-  --model-dir /model --host 0.0.0.0 --port 8080 --model-name MyModel
+exec python -m tiiny_example.llm.nanbeige_dflash.serve \
+  --model-dir /model --host 0.0.0.0 --port 8080 --model-name Nanbeige4.3-3B
 ```
 
-The gateway expects the server to use a threading HTTP server (not single-threaded `HTTPServer`) and expose `/props` with `n_ctx`:
+The gateway reads `n_ctx` from `GET /props`, which should return:
 
-```python
-{"default_generation_settings": {"n_ctx": int(model.context_length)}}
+```json
+{"default_generation_settings": {"n_ctx": 262144}}
 ```
 
-## Thin image vs baked image
+Use a threading HTTP server (`ThreadingHTTPServer`). A single-threaded server can block the launcher's readiness probe.
 
-The recommended layout uses one reusable **thin serving image** containing only the Python base and dependencies. Weights live in `model/`, not in the image.
+## Thin serving image
 
-Example `build/Dockerfile` (built from `build/` so the large model payload is excluded from the Docker build context):
+The recommended layout uses one reusable thin image for the Python base and dependencies. Model weights stay in `model/`, not in the image. The verified Nanbeige build context is the `build/` directory so the large payload is excluded:
 
 ```dockerfile
 FROM python:3.12-slim
-RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch==2.16.0
-RUN pip install --no-cache-dir numpy==2.3.5 transformers==5.27.1 tokenizers==0.23.3 safetensors==0.8.0 sentencepiece==0.2.3 pillow==13.0.0
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+RUN pip install --no-cache-dir numpy==2.5.5 transformers==5.27.1 tokenizers==0.23.3 safetensors==0.8.0 sentencepiece==0.2.3 pillow==13.0.0 huggingface_hub==2.7.0
 ENTRYPOINT ["/bin/bash", "/runtime/server.sh"]
 ```
 
-On the device, `DOCKER_CONFIG=/tmp/dcfg` is needed when `/root` is read-only.
+On the device, `/root` is read-only, so set `DOCKER_CONFIG=/tmp/dcfg`:
 
 ```bash
-sudo -n env DOCKER_CONFIG=/tmp/dcfg docker build -t owner/tiiny-serve:mymodel-20261223 build/
-sudo -n env DOCKER_CONFIG=/tmp/dcfg docker save owner/tiiny-serve:mymodel-20261223 \
-  | zstd -19 -T0 > package/image.tar.zst
-```
-
-A fully baked OCI image containing the weights also works, but costs one image per model and still needs a `model/` entry.
-
-## Build the blob
-
-```bash
-cd package
+sudo -n env DOCKER_CONFIG=/tmp/dcfg docker build -t ours/tiiny-serve:nanbeige-20261217 /data/tiiny-ops/nanbeige-build/build
+sudo -n env DOCKER_CONFIG=/tmp/dcfg docker save ours/tiiny-serve:nanbeige-20261217 | zstd -19 -T0 > /data/tiiny-ops/nanbeige-build/package/image.tar.zst
+cd /data/tiiny-ops/nanbeige-build/package
 chmod -R u=rwX,go=rX .
-tar -cf ../my-model-20261223.tiinymodel.tar \
-  tiiny-model.json model runtime image.tar.zst
-zstd -19 -T0 ../my-model-20261223.tiinymodel.tar \
-  -o ../my-model-20261223.tiinymodel.tar.zst
+tar -cf ../nanbeige4.3-3b-20261217.tiinymodel.tar tiiny-model.json model runtime image.tar.zst
+zstd -19 -T0 ../nanbeige4.3-3b-20261217.tiinymodel.tar -o ../nanbeige4.3-3b-20261217.tiinymodel.tar.zst
 ```
 
-For very large models, `zstd -T0` (fast level) is usually preferable; weights are already packed precision and compress poorly, so the blob is roughly the size of `model/` plus the thin image.
+A fully baked OCI image containing weights also works, but requires one image per model and still needs a `model/` entry.
 
-## Import and launch on a Tiiny
+## Local import API
 
-The importer exposes:
+The service container sees the host at `/host` and `/data/backend/tiiny_model_data` at `/config`. Place the package under `/data/backend/tiiny_model_data/import-packages/`, then call the gateway with the service token and `Host: api.tiiny`:
 
-- `POST /api/v1/models/import/local/inspect` — validate metadata/support first
-- `POST /api/v1/models/import/local` — import; returns SSE ending with `event: done`
-- `POST /api/v1/models/<encoded-model-id>/launch` — launch with `{"model_id": "..."}`
-- `GET /api/v1/models/running` — confirm running state and port
-- `POST /api/v1/models/<encoded-model-id>/stop`
+```bash
+POST /api/v1/models/import/local/inspect
+{"package_path": "/config/import-packages/nanbeige4.3-3b-20261217.tiinymodel.tar.zst"}
 
-Local packages are placed under `/data/backend/tiiny_model_data/import-packages/`; the service sees that directory as `/config/...`. Use the service token and `Host: api.tiiny` header for gateway requests. Check the import transaction/state contract in the deployment runbook before automating imports.
+POST /api/v1/models/import/local
+{"package_path": "/config/import-packages/nanbeige4.3-3b-20261217.tiinymodel.tar.zst"}
 
-Importing unpacks the package and loads the image into Docker; budget roughly the package size plus image size on `/data`. Workspace `model/` and `runtime/` areড় bind-mounted by the launcher.
+POST /api/v1/models/geekboy%2FNanbeige4.3-3B/launch
+{"model_id": "geekboy/Nanbeige4.3-3B"}
 
-## Sharing on Hugging Face
+GET  /api/v1/models/running
+POST /api/v1/models/geekboy%2FNanbeige4.3-3B/stop
+```
 
-- Host the `.tiinymodel.tar.zst` as a release file (or split it into `.partNN` files with a reassembly script/checksum if Hub upload/file-size limits require it).
-- A repo can also ship the unpacked package layout (`model/`, `runtime/`, `build/`, `tiiny-model.json`) so users can build the blob or import the directory locally.
-- Include the upstream checkpoint license/attribution, runtime/source notices, package checksums, hardware requirements (e.g. XH2 NPU and required memory), and tested model/runtime versions.
-- Verify that any bundled `tiiny_runtime` binary is redistributable; otherwise have users provide it from their Tiiny runtime/base image.
+`inspect` must report `import_support.supported: true`; check warnings before importing. The import call returns a server-sent event stream whose final event is `event: done` with `status: completed`. The Nanbeige verification imported successfully from the unpacked package directory as well as from the `.tiinymodel.tar.zst` blob.
+
+After launch, verify `/v1/chat/completions` with both non-streaming and streaming requests, then confirm the model and port in `GET /api/v1/models/running`.
+
+## Sharing built models
+
+- Host the `.tiinymodel.tar.zst` as a release asset, or split it into `.partNN` files with a reassembly script and checksum when upload or file-size limits require it.
+- A repository can also carry the unpacked layout (`model/`, `runtime/`, `build/`, `tiiny-model.json`) with a script that builds the blob.
+- Include the upstream checkpoint license and attribution, runtime/source notices, package checksums, hardware requirements, and tested Tiiny/runtime versions.
+- Confirm that `tiiny_runtime` may be redistributed in a public blob; otherwise have users supply it from their Tiiny runtime or base image.
+- Keep device state, host paths, secrets, and backups out of shared packages.
 
 ## Gotchas
 
-- Validate the manifest with `inspect` before importing; rejected fields fail after download.
-- A failed launch can leave a container named `tiiny_model`; clean it up before retrying.
-- Wrong `npu_usage` reserves the wrong NPU share and forces a delete/re-import to correct.
-- Single-threaded HTTP servers can wedge the launcher’s readiness probe; use `ThreadingHTTPServer`.
-- Do not include runtime state, host paths, secrets, or device-specific backups in the shared package.
+- Run `inspect` first; rejected manifest fields fail after the transfer and unpack stage.
+- A failed launch can leave a container named `tiiny_model`; remove it before retrying.
+- Importing reads and unpacks the package and loads the Docker image, so keep roughly package size plus image size free under `/data`.
+- Changing `npu_usage` after import requires deleting and re-importing the model.
