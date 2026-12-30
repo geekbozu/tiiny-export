@@ -8,7 +8,6 @@
 | `qwen3_5_2b` | `Qwen/Qwen3.5-2B` | 24 | 65536; 256, 1 | `transformers >= 5.0.0`; `craft` |
 | `qwen3_5_4b` | `Qwen/Qwen3.5-4B` | 32 | 65536; 256, 1 | `transformers >= 5.0.0`; `craft` |
 | `qwen3_5_9b` | `Qwen/Qwen3.5-9B` | 32 | 65536; 256, 1 | `transformers >= 5.0.0`; `craft` |
-| `qwen3_5_9b_mtp` | `Qwen/Qwen3.5-9B` | 32 (+1 MTP) | 65536; `llm` 256, 5, 1; `mtp` 256, 4, 1; `gdn_commit` 5 | `transformers >= 5.0.0`; `craft` |
 | `qwen3_5_27b` | `Qwen/Qwen3.5-27B` | 64 | 65536; 256, 1 | `transformers >= 5.0.0`; `craft` |
 
 ## Submodules and Full Export Command
@@ -16,27 +15,24 @@
 | Stage | Bucket/profile | Artifact kind | Runtime purpose |
 |---|---|---|---|
 | `vision_encoder` | single-bucket dynamic ViT | Native Craft | vision tower and merger |
-| `llm` | prefill `[256]`, decode `[1]` (`qwen3_5_9b_mtp`: also `llm` verify `[5]`, `mtp` `[256, 4, 1]`, `gdn_commit` `[5]`) | Native Craft | hybrid text decoder, LM head, and optional MTP draft/commit graphs |
+| `llm` | prefill `[256]`, decode `[1]` | Native Craft | hybrid text decoder and LM head |
 
 ```bash
 tiiny-export --model-type qwen3_5_4b --model-dir /models/Qwen3.5-4B --output-name qwen3.5-runtime
-
-# Qwen3.5-9B with 4-token Multi-Token Prediction (MTP) speculative decoding
-tiiny-export --model-type qwen3_5_9b_mtp --model-dir /models/Qwen3.5-9B --output-name qwen3.5-9b-mtp
 ```
 
 ## Model Module Partitioning
 
-- **Runtime:** tokenization, image resize/patch preparation, position interpolation, separate `time_position_ids` / `height_position_ids` / `width_position_ids` (published under `text_position_inputs`; text-only requests pass matching sequential positions), `linear_mask` for padded prefill, embedding insertion, sampling and cache/state bookkeeping (plus MTP draft/verify/rollback orchestration when `config.json` includes `mtp`).
-- **Exported Graph:** `vision_encoder` (consumes `hidden_states`, `pos_indices`, `pos_weights`, `rotary_pos_ids`, `attention_mask` and `valid_patch_mask`; returns `merged_hidden_states`) and `llm` (hybrid Gated DeltaNet + full-attention decoder, final norm and LM head; prefill uses `GDRBlockTriInverse` / `GDRChunkScan` updating recurrent state in place, decode uses `GDRRecurrentScan` returning updated recurrent state, both return convolution states, and full-attention KV caches update in place). For `qwen3_5_9b_mtp`, the `llm` Craft build group additionally materializes `llm` verify (`s=5`, single-pass WY Gated DeltaNet returning compact rollback buffers `gdn_conv`/`gdn_kw`/`gdn_da` plus `logits` and `hidden_states`), zero-weight `gdn_commit` (`s=5`, commits the accepted recurrent state via `step_onehot`), and `mtp` (`[256, 4, 1]`, sharing `lm_head.weight` inside `llm/weights.bin`).
+- **Runtime:** tokenization, image resize/patch preparation, position interpolation, separate `time_position_ids` / `height_position_ids` / `width_position_ids` (published under `text_position_inputs`; text-only requests pass matching sequential positions), `linear_mask` for padded prefill, embedding insertion, sampling and cache/state bookkeeping.
+- **Exported Graph:** `vision_encoder` (consumes `hidden_states`, `pos_indices`, `pos_weights`, `rotary_pos_ids`, `attention_mask` and `valid_patch_mask`; returns `merged_hidden_states`) and `llm` (hybrid Gated DeltaNet + full-attention decoder, final norm and LM head; prefill uses `GDRBlockTriInverse` / `GDRChunkScan` updating recurrent state in place, decode uses `GDRRecurrentScan` returning updated recurrent state, both return convolution states, and full-attention KV caches update in place).
 - **Copied Assets:** `token_embedding.safetensors`, tokenizer files and `generation_config.json` (generated if absent).
 
 ## Notes and Limitations
 
-- Checkpoints must contain `vision_config` and `model.visual.*` safetensors weights; vision dimensions must be multiples of `patch_size * spatial_merge_size`. `qwen3_5_9b_mtp` additionally requires `mtp.*` weights (`mtp.fc.weight`, `mtp.layers.0.*`, `mtp.norm.weight`, `mtp.pre_fc_norm_embedding.weight`, `mtp.pre_fc_norm_hidden.weight`).
-- Text weights default to 4-bit `ssfp` (`--int8` selects 8-bit); vision uses 8-bit `ssfp` independently of `--int8`. Quant groups are `attention`, `mlp`, and (for `qwen3_5_9b_mtp`) `mtp`.
+- Checkpoints must contain `vision_config` and `model.visual.*` safetensors weights; vision dimensions must be multiples of `patch_size * spatial_merge_size`.
+- Text weights default to 4-bit `ssfp` (`--int8` selects 8-bit); vision uses 8-bit `ssfp` independently of `--int8`. Quant groups are `attention` and `mlp`.
 - Context and KV cache capacity are capped at 65536; padded prefill requires `linear_mask`, and the compiler and runtime must support `GDRBlockTriInverse`, `GDRChunkScan` and `GDRRecurrentScan`.
-- Packaging requires `vision_encoder` and all declared `llm` build-group buckets (`[256, 1]` for standard variants; `llm[256, 5, 1]`, `mtp[256, 4, 1]`, and `gdn_commit[5]` for `qwen3_5_9b_mtp`); validate quantized mixed text/vision accuracy on target checkpoints before deployment.
+- Packaging requires `vision_encoder` and both `llm` buckets; validate quantized mixed text/vision accuracy on target checkpoints before deployment.
 - See [Craft backend](../../exporter/craft.md), [CLI reference](../../reference/cli.md), [shared LLM ABI](../common/llm-abi.md), and [RoPE conventions](../common/rope.md).
 
 ## License and Attribution

@@ -17,7 +17,6 @@
 - **Concurrency & precision**: `--max-concurrent`, `--weight-bits {4,5,6,7,8}`, `--act-bits {8,16}`, `--int8`, `--quant-groups`. `--max-concurrent` bounds parallel graph compilations (`0` unlimited), while Craft SDK `jobs` controls internal block parallelism. `--int8` is an alias for 8-bit weights when `--weight-bits` is omitted; per-model verified defaults apply when neither is passed.
 - **Multi-checkpoint paths**: `--tokenizer-dir`, `--extra-path`, `--codec-dir`, `--vae-dir`, `--preprocess-dir`, `--whisper-model-dir`.
 - **Stage & artifact control**: `--stages`, `--skip-stages`, `--reuse-artifacts`, `--skip-postprocess`, `--ui auto|rich|plain`.
-- **Environment check**: `export` and `stage` validate the active compiler environment (`tiiny-export-env` / Docker `/opt` `>= 0.2.0`, `tiiny_ir` API layout, `mlir_hmcc` Python ABI, and `hmcc-opt`) at startup before loading models; `list-stages` and `package` skip this check. Set `TIINY_EXPORT_SKIP_ENV_CHECK=1` to bypass when testing custom local HMCC builds.
 
 ## Workspaces and Artifacts
 

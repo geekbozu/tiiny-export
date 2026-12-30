@@ -229,3 +229,6 @@ work_dirs/
 
 # Env
 uv.lock
+
+# RE artifacts — never push (hold locally)
+.local-re/

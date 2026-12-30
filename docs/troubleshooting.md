@@ -4,7 +4,6 @@ Keep `output/<package>/logs/`, `artifacts.json`, the failing command, and the mo
 
 | Symptom | Check first | Recovery |
 |---|---|---|
-| Compiler environment check failed | `tiiny-export-env` wheel or Docker image version (`>= 0.2.0`), Python ABI match | `uv pip install -U "tiiny-export-env>=0.2.0"` or `docker pull tiinyinc/tiiny_export_env:cuda-latest` (`TIINY_EXPORT_SKIP_ENV_CHECK=1` bypasses for custom local HMCC builds) |
 | Model load failure | model directory, tokenizer, `transformers` version | inspect registry and model-page limits |
 | Craft compile failure | stage log under `latest/logs/`, diagnostic IR under `components/<stage>/ir/` | fix configuration/input and rerun the failed stage |
 | Package has missing artifacts | `artifacts.json` manifest keys | complete missing stages, then run `package` |
